@@ -177,6 +177,12 @@ keys go in Secrets you create yourself; see [deploy/kubernetes/README.md](deploy
 kubectl apply -n switchyard -k deploy/kubernetes
 ```
 
+## Performance
+
+On an Apple M3, the gateway adds about 44 µs per non-streaming request over a direct call to a
+local fake upstream (median of 10 runs: 78.9 µs vs 34.7 µs). Method, raw output and what isn't
+covered: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 ## Limits
 
 - Rate limits, budgets, breakers and the cache live in process memory. With several replicas each one
@@ -191,7 +197,7 @@ kubectl apply -n switchyard -k deploy/kubernetes
 ```sh
 make test       # go test -race ./...
 make lint       # gofmt + go vet
-make bench      # gateway vs direct, against a local fake upstream
+make bench      # gateway vs direct latency and throughput, local fake upstream
 make tf-check   # terraform fmt + validate
 make k8s-check  # render the Kustomize base + kubeconform
 ```
