@@ -3,8 +3,8 @@
 Switchyard is a small LLM gateway written in Go. It sits between your applications and
 OpenAI-compatible model APIs (Groq, OpenRouter, OpenAI, a self-hosted vLLM server) and gives
 every request the same handling: API keys with per-key rate limits and daily budgets, retries
-with backoff, fallback to another provider, an exact-match response cache, token and cost
-accounting, Prometheus metrics and OpenTelemetry traces.
+with backoff, fallback to another provider, per-target circuit breakers, an exact-match response
+cache, token and cost accounting, Prometheus metrics and OpenTelemetry traces.
 
 Clients don't change: they keep using their OpenAI SDK and point `base_url` at the gateway.
 
@@ -15,7 +15,7 @@ flowchart LR
         direction TB
         K[Key check] --> L[Rate limit<br/>+ daily budget] --> C{Cache?}
         C -->|miss| R[Route model name<br/>to targets]
-        R --> T[Retry with backoff,<br/>then fall back]
+        R --> T[Skip open breakers,<br/>retry with backoff,<br/>then fall back]
         T --> U[Count tokens,<br/>price, record]
     end
     T --> P1[Groq]
@@ -31,7 +31,7 @@ flowchart LR
   `POST /v1/embeddings`, `GET /v1/models`. Request fields the gateway doesn't know about pass
   through unchanged, and numbers keep their exact value. The same routes are also served under
   `/openai/v1/...`, the path Groq's SDKs use, so a Groq-SDK client only needs its base URL set
-  to the gateway's root.
+  to the gateway's root. `GET /healthz` answers without a key, for health probes.
 - **Model names you choose**: clients ask for `gpt-oss-120b`; the config maps that name to an
   ordered list of provider/model targets.
 - **Retries and fallback**: transient failures are retried with exponential backoff and jitter,
@@ -45,8 +45,8 @@ flowchart LR
   in US dollars that resets at 00:00 UTC.
 - **Cost accounting**: token counts come from each response's `usage` (for streams, the gateway
   adds `stream_options.include_usage` and reads the final chunk) and are priced per target.
-- **Response cache**: exact-match LRU cache with a TTL for embeddings and `temperature: 0`
-  chat requests, scoped to the client key.
+- **Response cache**: an opt-in exact-match LRU cache with a TTL for embeddings and
+  non-streaming `temperature: 0` chat requests, scoped to the client key.
 - **Observability**: one JSON log line per request; Prometheus metrics on a separate private
   listener; OpenTelemetry spans that continue the caller's W3C trace context and use the
   `gen_ai.*` attribute names.
@@ -54,6 +54,8 @@ flowchart LR
   for the free tier, and Kustomize manifests for Kubernetes.
 
 ## Quick start
+
+Building needs Go 1.26 or later.
 
 ```sh
 make build
@@ -75,15 +77,43 @@ reply = client.chat.completions.create(
 )
 ```
 
-Every response says which target served it and what it cost:
+Responses that come from a target carry these headers:
 
-```
-X-Switchyard-Target: groq/openai/gpt-oss-120b
-X-Switchyard-Cost-Usd: 0.0000036
-X-Switchyard-Cache: miss
-```
+| Header | Value |
+| --- | --- |
+| `X-Switchyard-Target` | The target that answered, for example `groq/openai/gpt-oss-120b` |
+| `X-Switchyard-Cost-Usd` | Estimated cost in US dollars: the response's `usage` at the target's prices, or `0` for a cache hit. Only on non-streaming successes; a stream's usage arrives in its last chunk, so its cost goes to the log and metrics |
+| `X-Switchyard-Cache` | `hit` or `miss`, only on requests the cache can serve |
 
 `switchyard check -config switchyard.yaml` validates a config without starting the server.
+
+## Configuration
+
+[switchyard.example.yaml](switchyard.example.yaml) is a working starting point. Durations are
+written like `250ms`, `30s` or `5m`. Unknown keys are rejected, so a typo fails at startup.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `listen` | `:8080` | API address. A `PORT` environment variable (Cloud Run sets one) replaces it with `:$PORT` |
+| `allow_anonymous` | `false` | Accept requests that send no key, as `anonymous`, with no rate limit or budget. Must be `true` when `keys` is empty; a wrong key is still rejected |
+| `providers.<name>.base_url` | | Base URL of an OpenAI-compatible API |
+| `providers.<name>.api_key_env` | | Environment variable that holds the provider's key; `serve` and `check` stop if it is unset. Leave it out for servers without auth |
+| `providers.<name>.headers` | | Extra headers sent with every request to that provider |
+| `models[].name`, `models[].targets` | | The name clients send, and its ordered targets: `provider`, `model` and `price` (`input`, `output`) in US dollars per million tokens |
+| `keys[].name`, `keys[].sha256` | | The name shown in logs and metrics, and the digest printed by `switchyard keygen` |
+| `keys[].requests_per_minute`, `keys[].daily_budget_usd` | `0` (no limit) | Per-key rate limit and daily budget |
+| `cache.enabled`, `cache.ttl`, `cache.max_entries` | `false`, `10m`, `1000` | Response cache |
+| `retry.max_attempts` | `2` | Attempts per target, the first one included |
+| `retry.base_delay`, `retry.max_delay` | `250ms`, `4s` | Backoff starts at `base_delay` and doubles up to `max_delay`, with jitter |
+| `breaker.failure_threshold`, `breaker.cooldown`, `breaker.disabled` | `5`, `30s`, `false` | [Circuit breakers](#circuit-breakers) |
+| `upstream_timeout` | `30s` | How long to wait for an upstream's response headers |
+| `request_timeout` | `5m` | Limit for a whole client request, including retries, fallbacks and a streamed body |
+| `max_body_bytes` | `4194304` (4 MiB) | Largest request body; larger ones get `413 request_too_large` |
+
+Commands are `serve` (the default), `check`, `keygen -name <name>` and `version`. `serve` and
+`check` read `-config` (default `switchyard.yaml`, or `$SWITCHYARD_CONFIG`). `serve` also takes
+`-metrics-listen` (default `127.0.0.1:9090`, or `$SWITCHYARD_METRICS_LISTEN`); an empty value
+turns the metrics listener off.
 
 ## How failures are handled
 
@@ -94,22 +124,24 @@ Each target is tried up to `retry.max_attempts` times before the gateway moves t
 | 2xx | Return it to the client |
 | 400, 413, 422 | Return it to the client. The request itself is wrong, so another provider won't help |
 | 408, 429, 5xx, network error | Retry this target with backoff (or its `Retry-After`), then fall back |
-| 429 with `Retry-After` above `retry.max_delay` | Fall back right away |
+| 408, 429 or 5xx with `Retry-After` above `retry.max_delay` | Fall back right away |
 | 401, 403, 404 and other 4xx | Fall back right away. This target is misconfigured or lacks the model |
 | Every target failed | `502 all_targets_failed` with the last error |
+| `request_timeout` ran out before any target answered | `504 upstream_timeout` |
 | Every target's breaker is open | `503 all_targets_unavailable` with `Retry-After`, without calling any upstream |
 
 ### Circuit breakers
 
-Each target (provider/model pair) has a breaker. A call counts as failed when the target is
-still failing after its retries, or answered 401/403/404; any response the gateway returns to the
-client, a 400 included, counts as a success. After `breaker.failure_threshold` failed calls in a
-row (default 5) the breaker opens and the target is skipped for `breaker.cooldown` (default 30s).
-After the cooldown one request is let through as a probe: success closes the breaker, failure
-opens it for another cooldown. Requests that end because the client left or the request deadline
-passed are not counted. Transitions are logged at warn level and exported as
-`switchyard_breaker_state`. Breakers are per process, like the rate limits below; set
-`breaker.disabled: true` to turn them off.
+Each target (provider/model pair) has a breaker. A call counts as failed when the gateway gives
+up on the target for one of the fall-back reasons in the table above: retries used up, a long
+`Retry-After`, or 401, 403, 404 and other 4xx. Any response the gateway returns to the client, a
+400 included, counts as a success. After `breaker.failure_threshold`
+failed calls in a row (default 5) the breaker opens and the target is skipped for
+`breaker.cooldown` (default 30s). After the cooldown one request is let through as a probe:
+success closes the breaker, failure opens it for another cooldown. Requests that end because the
+client left or the request deadline passed are not counted. Transitions are logged at warn level
+and exported as `switchyard_breaker_state`. Breakers are per process, like the rate limits below;
+set `breaker.disabled: true` to turn them off.
 
 Once a streamed response has started, it is never retried: the client already has part of it.
 
@@ -121,7 +153,7 @@ spent, `413 request_too_large`.
 ## Observability
 
 **Logs**: one JSON line per request on stdout, with key name, model, target, status, attempts,
-cache result, tokens, cost, duration and trace ID.
+cache result, tokens, cost, duration and, when the request has one, trace ID.
 
 **Metrics** (`-metrics-listen`, default `127.0.0.1:9090`, kept off the public port because the
 series include key names and spend):
@@ -136,32 +168,40 @@ series include key names and spend):
 | `switchyard_breaker_state` | `target` (0 closed, 1 open, 2 half-open) |
 | `switchyard_breaker_skips_total` | `target` |
 
-**Traces**: set `OTEL_EXPORTER_OTLP_ENDPOINT` (OTLP/HTTP) to export spans. Each request
-produces a server span plus one client span per upstream attempt (`chat <model>`), with
-`gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.usage.input_tokens` and
-`gen_ai.usage.output_tokens`. If the caller sends a `traceparent` header, the gateway's spans
-join the caller's trace.
+**Traces**: set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+(OTLP/HTTP) to export spans; `OTEL_SERVICE_NAME` replaces the default service name,
+`switchyard`. Each request produces a server span with `gen_ai.request.model`,
+`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`, plus one client span per upstream
+attempt (`chat <model>` or `embeddings <model>`) with `gen_ai.provider.name` and the target's
+`gen_ai.request.model`. If the caller sends a `traceparent` header, the gateway's spans join the
+caller's trace.
 
 ## Deploying to Google Cloud Run
 
 `deploy/terraform/gcp` creates an Artifact Registry repository, a service account, Secret
 Manager secrets for the config and provider keys, and a Cloud Run service that scales to zero.
-Defaults keep it inside the free tier: one instance at most, 1 vCPU and 256 MiB, CPU billed only
+Defaults are sized for the free tier: one instance at most, 1 vCPU and 256 MiB, CPU billed only
 during requests, and old images cleaned up. An optional billing budget alert can be added with
-`billing_account`.
+`billing_account`, and traces can go to `otlp_endpoint`;
+[variables.tf](deploy/terraform/gcp/variables.tf) describes every setting. The service runs with
+the metrics listener off, and with `public = true` (the default) Cloud Run lets unauthenticated
+calls through to the gateway, which still checks its own keys. CI runs `terraform fmt` and
+`terraform validate` on the module; it has not been applied to a real project yet.
 
-Provider keys never pass through Terraform, so they stay out of its state:
+Provider keys never pass through Terraform, so they stay out of its state. Terraform creates an
+empty secret for each name in `provider_key_envs`; list every `api_key_env` from the config there
+(the default is only `GROQ_API_KEY`), or the gateway won't start:
 
 ```sh
 cd deploy/terraform/gcp
-cp terraform.tfvars.example terraform.tfvars        # set project_id and config_file
+cp terraform.tfvars.example terraform.tfvars        # set project_id, config_file, provider_key_envs
 terraform init && terraform apply                    # repository, secrets, IAM; no service yet
 
 # add each provider key named in the provider_key_secrets output
 printf '%s' "$GROQ_API_KEY" | gcloud secrets versions add switchyard-groq-api-key --data-file=-
 
 # build and push an image to the repository output, then set image in terraform.tfvars
-docker build --platform linux/amd64 -t REPOSITORY/switchyard:v0.1.0 .
+docker build --platform linux/amd64 -t REPOSITORY/switchyard:v0.1.0 ../../..
 docker push REPOSITORY/switchyard:v0.1.0
 terraform apply                                      # creates the Cloud Run service; prints url
 ```
@@ -172,6 +212,8 @@ terraform apply                                      # creates the Cloud Run ser
 probes, separate Services for the API and for metrics, a NetworkPolicy that limits metrics to
 the `monitoring` namespace, and a service account without an API token. The config and provider
 keys go in Secrets you create yourself; see [deploy/kubernetes/README.md](deploy/kubernetes/README.md).
+CI renders the base and validates it with kubeconform against the Kubernetes 1.33 schemas; it has
+not been applied to a real cluster yet.
 
 ```sh
 kubectl apply -n switchyard -k deploy/kubernetes
@@ -180,17 +222,25 @@ kubectl apply -n switchyard -k deploy/kubernetes
 ## Performance
 
 On an Apple M3, the gateway adds about 44 µs per non-streaming request over a direct call to a
-local fake upstream (median of 10 runs: 78.9 µs vs 34.7 µs). Method, raw output and what isn't
-covered: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+local fake upstream (median of 10 runs: 78.9 µs vs 34.7 µs). It was measured on 2026-11-04 at
+2c325bc, before the circuit breakers were added. Method, raw output and what isn't covered:
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Limits
 
-- Rate limits, budgets, breakers and the cache live in process memory. With several replicas each one
-  enforces limits on its own share of traffic, which is why the Cloud Run module defaults to one
-  instance. A shared store (Redis) is the next step for horizontal scaling.
+- Rate limits, budgets, breakers and the cache live in process memory, so they start over when
+  the process restarts, which on Cloud Run happens each time the service scales to zero. With
+  several replicas each one enforces limits on its own share of traffic, which is why the Cloud
+  Run module defaults to one instance. A shared store (Redis) is the next step for horizontal
+  scaling.
 - Costs are estimates from the prices in the config and the `usage` each provider reports.
+  Budgets are checked before each request, so the request that crosses a budget is still served.
 - Streaming requests always receive the final usage chunk (`"choices": []`), even if the client
-  didn't ask for it. OpenAI SDKs handle it.
+  didn't ask for it. The OpenAI Python SDK parses it, but code that reads `choices[0]` from every
+  chunk has to skip it.
+- So far the gateway has been tested only against local fake upstreams (unit tests and manual
+  runs), not against a hosted provider such as Groq or OpenRouter. CI builds the container image
+  for linux/amd64 and linux/arm64 but doesn't run it.
 
 ## Development
 
