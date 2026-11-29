@@ -108,9 +108,9 @@ written like `250ms`, `30s` or `5m`. Unknown keys are rejected, so a typo fails 
 | `retry.base_delay`, `retry.max_delay` | `250ms`, `4s` | Backoff starts at `base_delay` and doubles up to `max_delay`, with jitter |
 | `breaker.failure_threshold`, `breaker.cooldown`, `breaker.disabled` | `5`, `30s`, `false` | [Circuit breakers](#circuit-breakers) |
 | `limits.store` | `memory` | Where rate-limit and budget state lives: `memory` (each process on its own) or `redis` (shared by every replica). See [Running several replicas](#running-several-replicas) |
-| `limits.redis.url_env` | `SWITCHYARD_REDIS_URL` | Environment variable holding the `redis://`, `rediss://` (TLS) or `unix://` URL, password included, so the password stays out of the config; `serve` and `check` stop if it is unset |
+| `limits.redis.url_env` | `SWITCHYARD_REDIS_URL` | Environment variable holding the `redis://`, `rediss://` (TLS) or `unix://` URL, password included, so the password stays out of the config; `serve` and `check` stop if it is unset or has no host. Surrounding white space is ignored |
 | `limits.redis.key_prefix` | `switchyard:` | Prefix of every key the gateway writes |
-| `limits.redis.timeout` | `100ms` | Limit for each Redis call, connecting and waiting for a free connection included |
+| `limits.redis.timeout` | `100ms` | Limit for each Redis call, connecting and waiting for a free connection included; at most `5s`, and `0` means the default |
 | `limits.redis.failure_mode` | `open` | What a request gets when Redis doesn't answer in time: `open` serves it without the check that failed, `closed` answers `503 limits_unavailable` |
 | `upstream_timeout` | `30s` | How long to wait for an upstream's response headers |
 | `request_timeout` | `5m` | Limit for a whole client request, including retries, fallbacks and a streamed body |
@@ -182,48 +182,63 @@ export SWITCHYARD_REDIS_URL='rediss://default:PASSWORD@redis.internal:6380/0'
 
 Replicas that share a URL and key prefix share each key's limits. The URL comes from the
 environment so its password never sits in the config file, and the gateway never logs it: the
-startup line shows `rediss://redacted@redis.internal:6380/0`. Percent-encode special characters
-in the password. Any server that runs Lua scripts works (Redis 6 or later, Valkey, managed
-offerings with a single endpoint); Redis Cluster and Sentinel aren't supported. Each key in use
-costs two small Redis keys, its bucket and the day's spend, both with a TTL; an eviction policy
-that drops them early (such as `allkeys-lru` under memory pressure) starts that key over.
+startup line shows `rediss://redacted@redis.internal:6380/0`, plus whether TLS is on. That line
+is a warning when `skip_verify=true` in the URL turns certificate checks off. The URL must name a
+host (or, for `unix://`, a socket path); percent-encode special characters in the password. Any
+server that runs Lua scripts works (Redis 6 or later, Valkey, managed offerings with a single
+endpoint); Redis Cluster and Sentinel aren't supported. Each key in use costs at most two small
+Redis keys, its bucket and the day's spend, both with a TTL; an eviction policy that drops them
+early (such as `allkeys-lru` under memory pressure) starts that key over.
 
 **What each limit means with several replicas**
 
 - *Rate limit*: one token bucket per key for the whole fleet. The bucket lives in a Redis hash
   and a Lua script refills it and takes a token in one atomic step, so concurrent replicas can't
-  both take the last token. Refill uses each replica's clock; a bucket's refill time never moves
-  backwards, so a replica whose clock lags can delay a refill slightly but never add tokens.
-  Buckets expire once they would be full again.
+  both take the last token. Refills follow the Redis server's clock (`TIME`, read inside the
+  script), so the replicas' clocks don't matter. A bucket's refill time never moves backwards, so
+  a failover to a server whose clock is behind delays refills by the difference but can't add
+  tokens. Buckets expire once they would be full again.
 - *Daily budget*: unchanged rules, now applied to the key's spend across every replica. The
   gateway checks spend before a request and adds the actual cost once the response is in
   (`INCRBYFLOAT`, atomic), because the cost is only known then. Nothing is reserved up front, so
   requests already in flight when a key reaches its budget are still served, as with one process.
-  The difference is the size of that overshoot: it is every request in flight for the key across
-  the fleet. Without Redis, N replicas could spend up to N times the budget, and a restart or a
-  scale to zero started the day over; the counters in Redis survive both. The day still ends at
-  00:00 UTC; each day's counter expires an hour after it.
+  The difference is the size of that overshoot: while Redis answers, it is every request in flight
+  for the key across the fleet. Without Redis, N replicas could spend up to N times the budget,
+  and a restart or a scale to zero started the day over. The counters in Redis survive both, as
+  long as Redis keeps its data: a Redis restart or failover without persistence starts the day
+  over too. The day ends at 00:00 UTC by each replica's clock, so replicas whose clocks disagree
+  switch days that far apart; each day's counter expires an hour after it. Spend is only written
+  for keys that have a budget.
 
 **When Redis is unavailable.** Every Redis call has a deadline (`limits.redis.timeout`) and is
-not retried, so a slow or unreachable Redis adds at most that timeout per call instead of
-stalling requests. A request makes up to three calls: the rate limit and the budget check before
-it, and recording its spend after the response, before a non-streaming response is sent (so a
-client never sees a response whose cost isn't counted yet). A failed check then follows
-`limits.redis.failure_mode`:
+not retried, so a slow or unreachable Redis can't stall requests. A request makes up to three
+calls: the rate limit and the budget check before it, and recording its spend after the response,
+before a non-streaming response is sent (so a client never sees a response whose cost isn't
+counted yet). Once one of them fails, the request makes no more: the failure mode applies to the
+checks left and its spend isn't written, so a stalled Redis costs a request one timeout. A failed
+check follows `limits.redis.failure_mode`:
 
-- `open` (the default) serves the request without the check that failed. The gateway exists to
-  keep model traffic flowing (retries, fallbacks, breakers), and a Redis outage shouldn't turn
-  into a gateway outage. The cost is that limits aren't enforced until Redis answers again.
+- `open` (the default) serves the request without the checks that failed or were skipped, even
+  when the key is already out of tokens or over its budget, so while Redis fails the overshoot
+  above has no bound. The gateway exists to keep model traffic flowing (retries, fallbacks,
+  breakers), and a Redis outage shouldn't turn into a gateway outage; the cost is that limits
+  aren't enforced until Redis answers again.
 - `closed` answers `503 limits_unavailable` with `Retry-After: 1` to keys that have a limit, so
-  no key can go past its budget while Redis is down. Keys without limits don't need Redis to be
-  admitted and keep working.
+  nothing is admitted unchecked while Redis can't answer. Keys without limits don't need Redis
+  and keep working. It can't keep the counter exact, though: see the next paragraph.
 
-In both modes, spend that can't be recorded is lost from the counter (it is still in
-`switchyard_cost_usd_total`). Every failure increments `switchyard_limits_store_errors_total`, and
-the gateway logs a warning at most once every 10 seconds, with the number of failures it held
-back, plus an info line when Redis answers again. `switchyard_limits_store_duration_seconds`
-shows how close calls get to the timeout. `serve` also pings Redis at startup and warns, without
-exiting, if it can't reach it.
+A spend write that fails isn't retried, in either mode. If Redis answered with an error, or the
+write was never sent or was skipped, the spend is certainly missing from the counter
+(`not_recorded`). If the call timed out or the connection dropped after the write was sent, Redis
+may or may not have applied it (`unknown`). Either way the counter can undercount, so once Redis
+answers again a key can be admitted past its budget by up to the missing amount, which
+`switchyard_limits_unrecorded_spend_usd_total` reports per key and outcome. The cost itself is
+always in `switchyard_cost_usd_total`. Every failed or skipped call increments
+`switchyard_limits_store_errors_total`, and the gateway logs a warning at most once every 10
+seconds, with the number of failures it held back, plus an info line when Redis answers again.
+`switchyard_limits_store_duration_seconds` shows how close calls get to the timeout. `serve` pings
+Redis at startup and warns, without exiting, if it can't reach it, and sends the Redis client's
+own log lines through the gateway's JSON log instead of plain text on stderr.
 
 ### What stays per process
 
@@ -256,7 +271,8 @@ series include key names and spend):
 | `switchyard_request_duration_seconds` | `model`, `stream` |
 | `switchyard_breaker_state` | `target` (0 closed, 1 open, 2 half-open) |
 | `switchyard_breaker_skips_total` | `target` |
-| `switchyard_limits_store_errors_total` | `operation` (`rate_limit`, `budget_check`, `budget_record`), `result` (`allowed` by `failure_mode: open`, `rejected` by `closed`, `lost` for spend that couldn't be recorded) |
+| `switchyard_limits_store_errors_total` | `operation` (`rate_limit`, `budget_check`, `budget_record`), `result` (`allowed` by `failure_mode: open`, `rejected` by `closed`; for spend, `not_recorded` or `unknown`). Counts calls that failed and calls skipped after a failure in the same request |
+| `switchyard_limits_unrecorded_spend_usd_total` | `key`, `outcome` (`not_recorded`: certainly missing from the counter; `unknown`: Redis may have added it) |
 | `switchyard_limits_store_duration_seconds` | `operation` |
 
 **Traces**: set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
@@ -339,8 +355,8 @@ Method, raw output and what isn't covered: [docs/BENCHMARKS.md](docs/BENCHMARKS.
   budget: after each cold start the key can spend the budget again. With several replicas each
   one enforces limits on its own share of traffic, which is why the Cloud Run module and the
   Kubernetes manifests default to one instance. `limits.store: redis` keeps buckets and the day's
-  spend in Redis instead, shared by every replica and kept across restarts and scale-to-zero; see
-  [Running several replicas](#running-several-replicas). The Redis store has been tested against
+  spend in Redis instead, shared by every replica and kept across restarts and scale-to-zero as
+  long as Redis keeps its data; see [Running several replicas](#running-several-replicas). The Redis store has been tested against
   miniredis (an in-process Redis for tests); the test against a real server runs only when
   `SWITCHYARD_TEST_REDIS_URL` is set and hasn't run in CI. Breakers and the cache are always per
   process.
@@ -349,7 +365,8 @@ Method, raw output and what isn't covered: [docs/BENCHMARKS.md](docs/BENCHMARKS.
   known from its response. Nothing is reserved up front, so every request already in flight when
   a key's spend reaches its budget is still served and charged, not just the one that crosses it:
   with the memory store, those in flight on that process; with Redis, those in flight on every
-  replica.
+  replica, and only while Redis answers (when it doesn't, see
+  [When Redis is unavailable](#running-several-replicas)).
 - Limits are checked before the cache, with either store, so a cache hit takes a rate-limit token
   and is refused once the key's budget is spent, although it costs nothing.
 - Streaming requests always receive the final usage chunk (`"choices": []`), even if the client

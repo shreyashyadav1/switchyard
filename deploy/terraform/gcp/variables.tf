@@ -39,7 +39,7 @@ variable "public" {
 }
 
 variable "max_instances" {
-  description = "Upper bound on instances. With the default memory limits store each instance enforces rate limits and budgets on its own, so keep 1; even then they start over on every cold start after scaling to zero, so a key can spend its daily budget again. With limits.store: redis in the config (and SWITCHYARD_REDIS_URL in provider_key_envs) instances share them and keep them across cold starts, and this can be raised."
+  description = "Upper bound on instances. With the default memory limits store each instance enforces rate limits and budgets on its own, so keep 1; even then they start over on every cold start after scaling to zero, so a key can spend its daily budget again. With limits.store: redis in the config (and SWITCHYARD_REDIS_URL in provider_key_envs) instances share them and keep them across cold starts, as long as Redis keeps its data, and this can be raised."
   type        = number
   default     = 1
 }

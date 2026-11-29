@@ -49,7 +49,8 @@ Notes:
     --from-literal=url="$SWITCHYARD_REDIS_URL"
   ```
 
-  Replicas then share each key's rate limit and daily spend, which also survive restarts.
+  Replicas then share each key's rate limit and daily spend, which also survive pod restarts as
+  long as Redis keeps its data (without persistence, a Redis restart starts the day over).
   Breakers and the cache stay per pod; the [main README](../../README.md#running-several-replicas)
   explains why and what happens when Redis is down.
 - Pods don't restart when a Secret changes. After updating the config, run
