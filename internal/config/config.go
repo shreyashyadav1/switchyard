@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -117,6 +118,10 @@ const (
 // limits.redis.url_env is not set.
 const DefaultRedisURLEnv = "SWITCHYARD_REDIS_URL"
 
+// MaxRedisTimeout bounds limits.redis.timeout: the timeout is there so that
+// a slow Redis can't hold requests up.
+const MaxRedisTimeout = 5 * time.Second
+
 // Limits says where per-key rate-limit and daily-budget state lives.
 type Limits struct {
 	// Store is "memory" (the default), which keeps the state in each process,
@@ -135,7 +140,8 @@ type Redis struct {
 	// other applications) can share one Redis database.
 	KeyPrefix string `yaml:"key_prefix"`
 	// Timeout bounds each Redis call, including connecting and waiting for a
-	// pooled connection.
+	// pooled connection. 0 means the default, 100ms, as with the other
+	// durations; at most MaxRedisTimeout.
 	Timeout time.Duration `yaml:"timeout"`
 	// FailureMode decides what happens to a request when Redis doesn't answer
 	// within Timeout: "open" serves it without the check that failed, "closed"
@@ -181,6 +187,9 @@ func Parse(data []byte, lookupEnv func(string) (string, bool)) (*Config, error) 
 	}
 	if r := c.Limits.Redis; c.Limits.Store == StoreRedis {
 		raw, ok := lookupEnv(r.URLEnv)
+		// A secret written with echo or read from a file often ends in a
+		// newline; no valid URL starts or ends with white space.
+		raw = strings.TrimSpace(raw)
 		if !ok || raw == "" {
 			return nil, fmt.Errorf("limits.redis: environment variable %s is not set", r.URLEnv)
 		}
@@ -201,7 +210,18 @@ func checkRedisURL(raw string) error {
 	if err != nil {
 		return errors.New("not a valid URL; percent-encode special characters in the password")
 	}
-	if u.Scheme != "redis" && u.Scheme != "rediss" && u.Scheme != "unix" {
+	switch u.Scheme {
+	case "redis", "rediss":
+		// go-redis would quietly use localhost for a URL without a host,
+		// such as redis:host:6379 or redis:///0.
+		if u.Opaque != "" || u.Hostname() == "" {
+			return errors.New("the URL has no host; write it as redis://host:6379/0 or rediss://host:6380/0")
+		}
+	case "unix":
+		if u.Opaque != "" || u.Path == "" {
+			return errors.New("the URL has no socket path; write it as unix:///path/to/redis.sock")
+		}
+	default:
 		return errors.New("the URL scheme must be redis, rediss or unix")
 	}
 	if _, err := redis.ParseURL(raw); err != nil {
@@ -347,8 +367,8 @@ func (c *Config) validate() error {
 		}
 	case StoreRedis:
 		r := c.Limits.Redis
-		if r.Timeout < 0 {
-			errs = append(errs, errors.New("limits.redis.timeout cannot be negative"))
+		if r.Timeout < 0 || r.Timeout > MaxRedisTimeout {
+			errs = append(errs, fmt.Errorf("limits.redis.timeout must be between 0 (the default, 100ms) and %v", MaxRedisTimeout))
 		}
 		if r.FailureMode != FailOpen && r.FailureMode != FailClosed {
 			errs = append(errs, fmt.Errorf("limits.redis.failure_mode must be open or closed, not %q", r.FailureMode))

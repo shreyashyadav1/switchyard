@@ -162,6 +162,24 @@ limits:
 	if r := cfg.Limits.Redis; *r != want {
 		t.Errorf("redis = %+v, want %+v", r, want)
 	}
+
+	// A trailing newline (echo, a secret file) is trimmed; a unix socket
+	// needs only a path.
+	for raw, want := range map[string]string{
+		"rediss://u:p@cache.internal:6380/1\n": "rediss://u:p@cache.internal:6380/1",
+		"  redis://cache.internal \t":          "redis://cache.internal",
+		"unix:///run/redis/redis.sock":         "unix:///run/redis/redis.sock",
+		"unix://u:p@/run/redis.sock?db=2":      "unix://u:p@/run/redis.sock?db=2",
+	} {
+		cfg, err := Parse([]byte(minimal+"limits: {store: redis}"), env(map[string]string{"SWITCHYARD_REDIS_URL": raw}))
+		if err != nil {
+			t.Errorf("%q: %v", raw, err)
+			continue
+		}
+		if got := cfg.Limits.Redis.URL; got != want {
+			t.Errorf("%q: URL = %q, want %q", raw, got, want)
+		}
+	}
 }
 
 func TestParseRejectsBadLimits(t *testing.T) {
@@ -180,7 +198,19 @@ func TestParseRejectsBadLimits(t *testing.T) {
 		"failure mode": {"limits: {store: redis, redis: {failure_mode: maybe}}", withURL("redis://h"),
 			`failure_mode must be open or closed, not "maybe"`},
 		"negative timeout": {"limits: {store: redis, redis: {timeout: -1s}}", withURL("redis://h"),
-			"timeout cannot be negative"},
+			"limits.redis.timeout must be between 0 (the default, 100ms) and 5s"},
+		"timeout too long": {"limits: {store: redis, redis: {timeout: 6s}}", withURL("redis://h"),
+			"limits.redis.timeout must be between"},
+		// go-redis would connect to localhost for each of these.
+		"opaque url": {"limits: {store: redis}", withURL("redis:u:" + password + "@myredis.internal:6379"),
+			"the URL has no host"},
+		"no host":                {"limits: {store: redis}", withURL("redis://"), "the URL has no host"},
+		"no host, database only": {"limits: {store: redis}", withURL("redis:///3"), "the URL has no host"},
+		"port only":              {"limits: {store: redis}", withURL("rediss://:" + password + "@:6380"), "the URL has no host"},
+		"unix without a path": {"limits: {store: redis}", withURL("unix://u:" + password + "@"),
+			"the URL has no socket path"},
+		"space inside": {"limits: {store: redis}", withURL("redis://u:" + password + "@my host:6379"),
+			"not a valid URL"},
 		"scheme": {"limits: {store: redis}", withURL("https://u:" + password + "@h"),
 			"scheme must be redis, rediss or unix"},
 		"unparsable url": {"limits: {store: redis}", withURL("redis://u:" + password + "@h:port"),
