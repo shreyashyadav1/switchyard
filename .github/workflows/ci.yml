@@ -36,6 +36,36 @@ jobs:
       - name: Validate the example config
         run: GROQ_API_KEY=dummy OPENROUTER_API_KEY=dummy ./bin/switchyard check -config switchyard.example.yaml
 
+  redis:
+    name: Redis store against real Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    env:
+      SWITCHYARD_TEST_REDIS_URL: redis://localhost:6379/15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Store tests on Redis 7.4 (the Lua runs on Redis, not miniredis)
+        shell: bash
+        run: |
+          go test -race -count=1 -run 'TestRealRedis' -v ./internal/limits/ | tee redis-test.out
+          # Fail if the test was skipped rather than run.
+          grep -q -- '--- PASS: TestRealRedis' redis-test.out
+
   docker:
     name: Docker image
     runs-on: ubuntu-latest
