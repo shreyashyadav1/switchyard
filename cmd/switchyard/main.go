@@ -123,14 +123,12 @@ func serve(args []string) error {
 	}
 	defer gw.Close()
 	if cfg.Limits.Store == config.StoreRedis {
-		// Not fatal: requests fail open or closed, as configured, until
-		// Redis answers.
-		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if err := gw.PingLimits(pingCtx); err != nil {
+		// Bounded by limits.redis.timeout, like every Redis call. Not fatal:
+		// requests fail open or closed, as configured, until Redis answers.
+		if err := gw.PingLimits(ctx); err != nil {
 			log.Warn("limits store unreachable at startup", "error", err.Error(),
 				"failure_mode", cfg.Limits.Redis.FailureMode)
 		}
-		cancel()
 	}
 
 	servers := []*http.Server{newServer(listen, gw.Handler())}

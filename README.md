@@ -184,7 +184,9 @@ Replicas that share a URL and key prefix share each key's limits. The URL comes 
 environment so its password never sits in the config file, and the gateway never logs it: the
 startup line shows `rediss://redacted@redis.internal:6380/0`. Percent-encode special characters
 in the password. Any server that runs Lua scripts works (Redis 6 or later, Valkey, managed
-offerings with a single endpoint); Redis Cluster and Sentinel aren't supported.
+offerings with a single endpoint); Redis Cluster and Sentinel aren't supported. Each key in use
+costs two small Redis keys, its bucket and the day's spend, both with a TTL; an eviction policy
+that drops them early (such as `allkeys-lru` under memory pressure) starts that key over.
 
 **What each limit means with several replicas**
 

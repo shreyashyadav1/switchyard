@@ -67,7 +67,7 @@ func (g *Gateway) openLimits() error {
 		slog.String("store", config.StoreRedis),
 		slog.String("url", limits.RedactURL(r.URL)),
 		slog.String("key_prefix", r.KeyPrefix),
-		slog.Duration("timeout", r.Timeout),
+		slog.String("timeout", r.Timeout.String()),
 		slog.String("failure_mode", r.FailureMode))
 	return nil
 }
