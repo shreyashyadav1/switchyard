@@ -54,3 +54,7 @@ All notable changes to this project are documented here. The format follows
   upstream, hosted providers such as Groq included, received it, together with any W3C `baggage`
   the caller sent. The caller's baggage is now never read or forwarded, to any provider, and the
   propagator `serve` installs no longer handles baggage.
+- `golang.org/x/net` v0.59.0 → v0.62.0, the first release that fixes all seven advisories against
+  v0.59.0 (GO-2026-6603, GO-2026-6610, GO-2026-6611, GO-2026-6612, GO-2026-6617, GO-2026-6860,
+  GO-2026-6866); with it `golang.org/x/sys` v0.49.0 and `golang.org/x/text` v0.43.0. `go.mod`
+  now names `toolchain go1.26.11`, so CI builds and tests with Go 1.26.11 instead of 1.26.0.
