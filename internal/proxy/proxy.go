@@ -174,6 +174,9 @@ type exchange struct {
 	usage    usage.Usage
 	cost     float64
 	err      error
+	// limitsFailed is set when a limits store call failed; the request makes
+	// no more of them.
+	limitsFailed bool
 }
 
 func (g *Gateway) forward(endpoint string) http.HandlerFunc {
@@ -199,7 +202,7 @@ func (g *Gateway) forward(endpoint string) http.HandlerFunc {
 			return
 		}
 		ex.key = id.Name
-		if !g.admit(ctx, sw, id) {
+		if !g.admit(ctx, sw, id, ex) {
 			return
 		}
 
@@ -536,7 +539,7 @@ func (g *Gateway) relayStream(w http.ResponseWriter, resp *http.Response, t conf
 func (g *Gateway) record(id auth.Identity, t config.Target, u usage.Usage, ex *exchange) {
 	ex.usage = u
 	ex.cost = usage.Cost(t.Price, u)
-	g.recordSpend(id.Name, ex.cost)
+	g.recordSpend(id, ex.cost, ex)
 	g.metrics.Tokens.WithLabelValues(t.Label(), "input").Add(float64(u.InputTokens))
 	g.metrics.Tokens.WithLabelValues(t.Label(), "output").Add(float64(u.OutputTokens))
 	g.metrics.CostUSD.WithLabelValues(id.Name, t.Label()).Add(ex.cost)

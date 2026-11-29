@@ -63,15 +63,34 @@ func (g *Gateway) openLimits() error {
 	}
 	g.metrics.LimitsErrors.WithLabelValues(opRateLimit, result)
 	g.metrics.LimitsErrors.WithLabelValues(opBudgetCheck, result)
-	g.metrics.LimitsErrors.WithLabelValues(opBudgetRecord, "lost")
-	g.log.Info("limits store",
+	g.metrics.LimitsErrors.WithLabelValues(opBudgetRecord, spendNotRecorded)
+	g.metrics.LimitsErrors.WithLabelValues(opBudgetRecord, spendUnknown)
+	// skip_verify=true in the URL turns certificate checks off; the redacted
+	// URL drops the query, so say so here, at warn level.
+	level := slog.LevelInfo
+	if store.TLS() == limits.TLSUnverified {
+		level = slog.LevelWarn
+	}
+	g.log.LogAttrs(context.Background(), level, "limits store",
 		slog.String("store", config.StoreRedis),
 		slog.String("url", limits.RedactURL(r.URL)),
+		slog.String("tls", store.TLS()),
 		slog.String("key_prefix", r.KeyPrefix),
 		slog.String("timeout", r.Timeout.String()),
 		slog.String("failure_mode", r.FailureMode))
 	return nil
 }
+
+// What became of spend that couldn't be added to the store.
+const (
+	// spendNotRecorded: certainly not in the counter. Redis answered with an
+	// error, the command was never sent, or it was skipped because the store
+	// had already failed during the request.
+	spendNotRecorded = "not_recorded"
+	// spendUnknown: a timeout or a dropped connection after the command was
+	// sent; Redis may or may not have added it.
+	spendUnknown = "unknown"
+)
 
 // PingLimits checks that the limits store answers. The memory store always
 // does.
@@ -83,13 +102,18 @@ func (g *Gateway) PingLimits(ctx context.Context) error { return g.limits.Ping(c
 // The budget is checked here and the actual cost added by recordSpend once
 // the response is in, because the cost is known only then. Requests already
 // in flight when a key reaches its budget are still served, on every replica.
-func (g *Gateway) admit(ctx context.Context, w http.ResponseWriter, id auth.Identity) bool {
+//
+// Once a store call fails, the request makes no more of them: the failure
+// mode applies to the checks left, and its spend isn't recorded, so a
+// stalled Redis costs a request one timeout rather than three.
+func (g *Gateway) admit(ctx context.Context, w http.ResponseWriter, id auth.Identity, ex *exchange) bool {
 	if id.RequestsPerMinute > 0 {
 		start := time.Now()
 		ok, wait, err := g.limits.Allow(ctx, id.Name, id.RequestsPerMinute)
 		g.storeDone(opRateLimit, start, err)
 		switch {
 		case err != nil:
+			ex.limitsFailed = true
 			if !g.storeFailed(ctx, w, opRateLimit, id.Name, err) {
 				return false
 			}
@@ -101,11 +125,18 @@ func (g *Gateway) admit(ctx context.Context, w http.ResponseWriter, id auth.Iden
 		}
 	}
 	if id.DailyBudgetUSD > 0 {
+		if ex.limitsFailed {
+			// Only failure_mode open gets here: skip the check, unenforced
+			// like the one that failed.
+			g.metrics.LimitsErrors.WithLabelValues(opBudgetCheck, "allowed").Inc()
+			return true
+		}
 		start := time.Now()
 		spent, err := g.limits.Spent(ctx, id.Name)
 		g.storeDone(opBudgetCheck, start, err)
 		switch {
 		case err != nil:
+			ex.limitsFailed = true
 			if !g.storeFailed(ctx, w, opBudgetCheck, id.Name, err) {
 				return false
 			}
@@ -119,18 +150,30 @@ func (g *Gateway) admit(ctx context.Context, w http.ResponseWriter, id auth.Iden
 }
 
 // recordSpend adds a served request's cost to its key's spend for the day.
-// It doesn't use the request's context: a client that leaves mid-stream has
-// still been billed by the upstream.
-func (g *Gateway) recordSpend(key string, usd float64) {
-	if usd <= 0 {
+// Only keys with a budget: nothing reads the others' spend, and their cost
+// still reaches switchyard_cost_usd_total. It doesn't use the request's
+// context: a client that leaves mid-stream has still been billed by the
+// upstream.
+func (g *Gateway) recordSpend(id auth.Identity, usd float64, ex *exchange) {
+	if usd <= 0 || id.DailyBudgetUSD <= 0 {
+		return
+	}
+	if ex.limitsFailed {
+		g.metrics.LimitsErrors.WithLabelValues(opBudgetRecord, spendNotRecorded).Inc()
+		g.metrics.LimitsUnrecordedUSD.WithLabelValues(id.Name, spendNotRecorded).Add(usd)
 		return
 	}
 	start := time.Now()
-	err := g.limits.Add(context.Background(), key, usd)
+	err := g.limits.Add(context.Background(), id.Name, usd)
 	g.storeDone(opBudgetRecord, start, err)
 	if err != nil {
-		g.metrics.LimitsErrors.WithLabelValues(opBudgetRecord, "lost").Inc()
-		g.warnStore(opBudgetRecord, key, "lost", err, slog.Float64("cost_usd", usd))
+		outcome := spendUnknown
+		if limits.NotRecorded(err) {
+			outcome = spendNotRecorded
+		}
+		g.metrics.LimitsErrors.WithLabelValues(opBudgetRecord, outcome).Inc()
+		g.metrics.LimitsUnrecordedUSD.WithLabelValues(id.Name, outcome).Add(usd)
+		g.warnStore(opBudgetRecord, id.Name, outcome, err, slog.Float64("cost_usd", usd))
 	}
 }
 
@@ -139,10 +182,16 @@ func (g *Gateway) recordSpend(key string, usd float64) {
 // (failure_mode open) or answers 503 (closed). It returns whether the
 // request may go ahead.
 func (g *Gateway) storeFailed(ctx context.Context, w http.ResponseWriter, op, key string, err error) bool {
-	if errors.Is(ctx.Err(), context.Canceled) {
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
 		// The client left: nobody is waiting for an answer, and it says
-		// nothing about the store. A passed request deadline is handled
-		// below, so the client still gets a response.
+		// nothing about the store.
+		return false
+	case ctx.Err() != nil:
+		// The request's own deadline passed during the call: a timeout like
+		// any other, not a store failure.
+		writeError(w, http.StatusGatewayTimeout, "upstream_error", "upstream_timeout",
+			"The request timed out before any target answered.")
 		return false
 	}
 	if g.failOpen {

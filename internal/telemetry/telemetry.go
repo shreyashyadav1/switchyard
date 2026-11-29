@@ -31,10 +31,15 @@ type Metrics struct {
 	BreakerState *prometheus.GaugeVec
 	// BreakerSkips counts requests that skipped a target because its breaker was open.
 	BreakerSkips *prometheus.CounterVec
-	// LimitsErrors counts failed limits store calls by operation (rate_limit,
-	// budget_check, budget_record) and result: allowed (failure_mode open),
-	// rejected (closed) or lost (spend that could not be recorded).
+	// LimitsErrors counts limits store checks and writes that failed, or were
+	// skipped after an earlier failure in the same request, by operation
+	// (rate_limit, budget_check, budget_record) and result: allowed
+	// (failure_mode open), rejected (closed), not_recorded or unknown (spend).
 	LimitsErrors *prometheus.CounterVec
+	// LimitsUnrecordedUSD is spend that couldn't be added to a key's counter,
+	// by key and outcome: not_recorded (certainly missing) or unknown (Redis
+	// may have added it before the reply was lost).
+	LimitsUnrecordedUSD *prometheus.CounterVec
 	// LimitsDuration is how long limits store calls take, by operation.
 	LimitsDuration *prometheus.HistogramVec
 }
@@ -76,8 +81,12 @@ func NewMetrics() *Metrics {
 		}, []string{"target"}),
 		LimitsErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "switchyard_limits_store_errors_total",
-			Help: "Failed rate-limit and budget store calls by operation and what the gateway did instead.",
+			Help: "Rate-limit and budget store calls that failed or were skipped after a failure, by operation and what the gateway did instead.",
 		}, []string{"operation", "result"}),
+		LimitsUnrecordedUSD: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchyard_limits_unrecorded_spend_usd_total",
+			Help: "Spend in US dollars that could not be added to a key's daily counter, by key and outcome (not_recorded or unknown).",
+		}, []string{"key", "outcome"}),
 		LimitsDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "switchyard_limits_store_duration_seconds",
 			Help:    "Rate-limit and budget store call duration by operation.",
@@ -85,7 +94,7 @@ func NewMetrics() *Metrics {
 		}, []string{"operation"}),
 	}
 	reg.MustRegister(m.Requests, m.Attempts, m.Tokens, m.CostUSD, m.Duration, m.BreakerState, m.BreakerSkips,
-		m.LimitsErrors, m.LimitsDuration)
+		m.LimitsErrors, m.LimitsUnrecordedUSD, m.LimitsDuration)
 	return m
 }
 

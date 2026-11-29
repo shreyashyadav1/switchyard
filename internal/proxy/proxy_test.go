@@ -146,6 +146,16 @@ func (h *harness) post(t *testing.T, path, body string, header ...string) *http.
 	return resp
 }
 
+// budgeted returns a token and the YAML for a key named "budgeted" with a
+// large daily budget: spend is only recorded for keys with a budget.
+func budgeted(t testing.TB) (token, yaml string) {
+	token, digest, err := auth.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token, fmt.Sprintf("  - {name: budgeted, sha256: %s, daily_budget_usd: 1000}", digest)
+}
+
 // spent reads key's spend for today from the gateway's limits store.
 func spent(t testing.TB, gw *Gateway, key string) float64 {
 	t.Helper()
@@ -181,7 +191,9 @@ const chatBody = `{"model":"chat","messages":[{"role":"user","content":"hi"}],"s
 func TestForwardsToFirstTarget(t *testing.T) {
 	primary := newUpstream(t, func(w http.ResponseWriter, _ int, _ map[string]any) { completion(w, 1000, 500) })
 	secondary := newUpstream(t, status(500))
-	h := newHarness(t, primary, secondary, "")
+	token, key := budgeted(t)
+	h := newHarness(t, primary, secondary, key)
+	h.token = token
 
 	resp := h.post(t, "/v1/chat/completions", chatBody)
 	if resp.StatusCode != 200 {
@@ -204,7 +216,7 @@ func TestForwardsToFirstTarget(t *testing.T) {
 	if _, ok := body["stream_options"]; ok {
 		t.Error("non-streaming requests must not get stream_options")
 	}
-	if got := spent(t, h.gw, "test"); got != 0.002 {
+	if got := spent(t, h.gw, "budgeted"); got != 0.002 {
 		t.Errorf("ledger = %v", got)
 	}
 	if secondary.calls.Load() != 0 {
@@ -467,7 +479,9 @@ func TestStreamingPassesChunksAndCountsUsage(t *testing.T) {
 			w.(http.Flusher).Flush()
 		}
 	})
-	h := newHarness(t, primary, newUpstream(t, status(500)), "")
+	token, key := budgeted(t)
+	h := newHarness(t, primary, newUpstream(t, status(500)), key)
+	h.token = token
 
 	resp := h.post(t, "/v1/chat/completions",
 		`{"model":"chat","stream":true,"stream_options":{"foo":1},"messages":[{"role":"user","content":"hi"}]}`)
@@ -490,7 +504,7 @@ func TestStreamingPassesChunksAndCountsUsage(t *testing.T) {
 		t.Errorf("stream_options = %v: include_usage must be added and client options kept", opts)
 	}
 	// 2000 × $1/M + 1000 × $2/M
-	if got := spent(t, h.gw, "test"); got != 0.004 {
+	if got := spent(t, h.gw, "budgeted"); got != 0.004 {
 		t.Errorf("ledger = %v, want 0.004", got)
 	}
 }

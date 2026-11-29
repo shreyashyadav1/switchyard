@@ -20,6 +20,7 @@ import (
 
 	"github.com/shreyashyadav1/switchyard/internal/auth"
 	"github.com/shreyashyadav1/switchyard/internal/config"
+	"github.com/shreyashyadav1/switchyard/internal/limits"
 	"github.com/shreyashyadav1/switchyard/internal/proxy"
 	"github.com/shreyashyadav1/switchyard/internal/telemetry"
 )
@@ -116,6 +117,10 @@ func serve(args []string) error {
 	shutdownTracing, err := telemetry.SetupTracing(ctx, version)
 	if err != nil {
 		return fmt.Errorf("tracing: %w", err)
+	}
+	if cfg.Limits.Store == config.StoreRedis {
+		// go-redis logs plain text to stderr by default.
+		limits.SetClientLogger(log, cfg.Limits.Redis.URL)
 	}
 	gw, err := proxy.New(cfg, telemetry.NewMetrics(), log)
 	if err != nil {
