@@ -23,6 +23,7 @@ providers:
     api_key_env: GROQ_API_KEY
   local:
     base_url: http://localhost:8000/v1
+    propagate_trace: true
 models:
   - name: fast
     targets:
@@ -49,6 +50,10 @@ retry:
 	}
 	if cfg.Providers["local"].APIKey != "" {
 		t.Error("provider without api_key_env should have no key")
+	}
+	if cfg.Providers["groq"].PropagateTrace || !cfg.Providers["local"].PropagateTrace {
+		t.Errorf("propagate_trace: groq %v, local %v; want it off unless set",
+			cfg.Providers["groq"].PropagateTrace, cfg.Providers["local"].PropagateTrace)
 	}
 	if cfg.Listen != ":8080" || cfg.Retry.MaxAttempts != 2 || cfg.Retry.BaseDelay != 100*time.Millisecond {
 		t.Errorf("defaults not applied: %+v", cfg)

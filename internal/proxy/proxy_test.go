@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,15 +17,23 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/shreyashyadav1/switchyard/internal/auth"
 	"github.com/shreyashyadav1/switchyard/internal/config"
 	"github.com/shreyashyadav1/switchyard/internal/telemetry"
 )
 
-// upstream is a fake OpenAI-compatible provider that records what it got.
+// upstreamLogSize bounds an upstream's request log. Tests send a few dozen
+// requests at most; BenchmarkOverhead sends millions, and keeping them all
+// grew its process to about 3 GB.
+const upstreamLogSize = 1000
+
+// upstream is a fake OpenAI-compatible provider that records what it got:
+// the body, headers and path of each request, in a log that holds at most
+// upstreamLogSize requests and then starts over.
 type upstream struct {
 	*httptest.Server
 	calls   atomic.Int32
@@ -42,6 +51,14 @@ func newUpstream(t testing.TB, respond func(w http.ResponseWriter, call int, bod
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		n := int(u.calls.Add(1))
 		u.mu.Lock()
+		if len(u.bodies) == upstreamLogSize {
+			// Start over, reusing the arrays: each request is still decoded,
+			// copied and stored as before, but the log stops growing.
+			clear(u.bodies)
+			clear(u.headers)
+			clear(u.paths)
+			u.bodies, u.headers, u.paths = u.bodies[:0], u.headers[:0], u.paths[:0]
+		}
 		u.bodies = append(u.bodies, body)
 		u.headers = append(u.headers, r.Header.Clone())
 		u.paths = append(u.paths, r.URL.Path)
@@ -106,6 +123,15 @@ retry: {max_attempts: 2, base_delay: 10ms, max_delay: 1s}
 keys:
   - {name: test, sha256: %s}
 %s`, primary.URL+"/v1", secondary.URL+"/v1/", digest, extra)
+	h := startHarness(t, yaml, env, logs)
+	h.token = token
+	return h
+}
+
+// startHarness starts a gateway with the given YAML config. PRIMARY_KEY is
+// set in its environment, along with env.
+func startHarness(t testing.TB, yaml string, env map[string]string, logs io.Writer) *harness {
+	t.Helper()
 	cfg, err := config.Parse([]byte(yaml), func(k string) (string, bool) {
 		if k == "PRIMARY_KEY" {
 			return "sk-primary", true
@@ -116,7 +142,7 @@ keys:
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{token: token}
+	h := &harness{}
 	h.gw, err = New(cfg, telemetry.NewMetrics(), slog.New(slog.NewJSONHandler(logs, nil)))
 	if err != nil {
 		t.Fatal(err)
@@ -567,6 +593,105 @@ func TestCacheableRules(t *testing.T) {
 	}
 }
 
+// sizedCompletion returns a chat completion with usage that is exactly n
+// bytes long.
+func sizedCompletion(n int) string {
+	head := `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"`
+	tail := `"}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}`
+	return head + strings.Repeat("a", n-len(head)-len(tail)) + tail
+}
+
+func TestResponseSizeLimit(t *testing.T) {
+	const limit = 4096
+	const deterministic = `{"model":"chat","temperature":0,"messages":[{"role":"user","content":"hi"}]}`
+	cases := []struct {
+		name    string
+		size    int
+		chunked bool // no Content-Length: the gateway finds the size by reading
+	}{
+		{"at the limit", limit, false},
+		{"at the limit, chunked", limit, true},
+		{"over the limit", limit + 1, false},
+		{"over the limit, chunked", limit + 1, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := sizedCompletion(tc.size)
+			primary := newUpstream(t, func(w http.ResponseWriter, _ int, _ map[string]any) {
+				w.Header().Set("Content-Type", "application/json")
+				if tc.chunked {
+					w.(http.Flusher).Flush()
+				} else {
+					w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				}
+				io.WriteString(w, body)
+			})
+			secondary := newUpstream(t, func(w http.ResponseWriter, _ int, _ map[string]any) { completion(w, 1, 1) })
+			token, key := budgeted(t)
+			logs := &syncBuffer{}
+			h := newHarnessEnv(t, primary, secondary, key+"\ncache: {enabled: true}", nil, logs)
+			h.token = token
+			if h.gw.maxResponse != 64<<20 {
+				t.Fatalf("default limit = %d, want 64 MiB", h.gw.maxResponse)
+			}
+			h.gw.maxResponse = limit
+			tooLarge := h.gw.metrics.ResponseTooLarge.WithLabelValues("primary/big-model")
+
+			if tc.size <= limit {
+				resp := h.post(t, "/v1/chat/completions", deterministic)
+				if got := readAll(t, resp); resp.StatusCode != 200 || got != body {
+					t.Fatalf("status %d, %d bytes; want 200 and the whole %d-byte body", resp.StatusCode, len(got), len(body))
+				}
+				if got := resp.Header.Get(headerCost); got != "0.00014" {
+					t.Errorf("cost header = %q, want 0.00014", got)
+				}
+				hit := h.post(t, "/v1/chat/completions", deterministic)
+				if hit.Header.Get(headerCache) != "hit" || readAll(t, hit) != body {
+					t.Error("the response should be cached whole")
+				}
+				if got := testutil.ToFloat64(tooLarge); got != 0 {
+					t.Errorf("too-large metric = %v, want 0", got)
+				}
+				return
+			}
+
+			// Twice: a refused response must not be cached.
+			for range 2 {
+				resp := h.post(t, "/v1/chat/completions", deterministic)
+				if resp.StatusCode != http.StatusBadGateway || errorCode(t, resp) != "upstream_response_too_large" {
+					t.Fatalf("status %d, want 502 upstream_response_too_large", resp.StatusCode)
+				}
+				if got := resp.Header.Get(headerTarget); got != "primary/big-model" {
+					t.Errorf("target header = %q", got)
+				}
+				if resp.Header.Get(headerCache) != "" || resp.Header.Get(headerCost) != "" {
+					t.Error("a refused response must not carry cache or cost headers")
+				}
+			}
+			if primary.calls.Load() != 2 || secondary.calls.Load() != 0 {
+				t.Errorf("calls: primary %d, secondary %d; want 2 and 0 (no retry, no fallback, no cache)",
+					primary.calls.Load(), secondary.calls.Load())
+			}
+			if got := testutil.ToFloat64(tooLarge); got != 2 {
+				t.Errorf("too-large metric = %v, want 2", got)
+			}
+			if got := spent(t, h.gw, "budgeted"); got != 0 {
+				t.Errorf("spend = %v; the cost of a refused response is unknown", got)
+			}
+			lines := logs.lines(t, "request")
+			if len(lines) != 2 {
+				t.Fatalf("got %d request log lines, want 2", len(lines))
+			}
+			for _, line := range lines {
+				if line["status"] != float64(502) || line["level"] != "WARN" ||
+					!strings.Contains(fmt.Sprint(line["error"]), "larger than 4096 bytes") {
+					t.Errorf("log line = %v, want a 502 warning with the error", line)
+				}
+			}
+		})
+	}
+}
+
 func TestRateLimit(t *testing.T) {
 	primary := newUpstream(t, func(w http.ResponseWriter, _ int, _ map[string]any) { completion(w, 1, 1) })
 	token, digest, _ := auth.NewToken()
@@ -631,16 +756,125 @@ func TestRequestValidation(t *testing.T) {
 	}
 }
 
-func TestTraceContextPropagates(t *testing.T) {
-	otel.SetTextMapPropagator(propagation.TraceContext{})
-	primary := newUpstream(t, func(w http.ResponseWriter, _ int, _ map[string]any) { completion(w, 1, 1) })
-	h := newHarness(t, primary, newUpstream(t, status(500)), "")
+// The trace context and baggage an instrumented caller sends.
+const (
+	callerTraceID     = "4bf92f3577b34da6a3ce929d0e0e4736"
+	callerSpanID      = "00f067aa0ba902b7"
+	callerTraceparent = "00-" + callerTraceID + "-" + callerSpanID + "-01"
+	callerTracestate  = "vendor=opaque"
+)
 
-	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
-	h.post(t, "/v1/chat/completions", chatBody, "traceparent", "00-"+traceID+"-00f067aa0ba902b7-01")
-	_, hdr := primary.last()
-	if got := hdr.Get("traceparent"); !strings.Contains(got, traceID) {
-		t.Errorf("upstream traceparent = %q, want trace id %s", got, traceID)
+// newTraceHarness starts a gateway with two models: "hosted", served by a
+// provider with default settings, as a hosted API such as Groq would be, and
+// "selfhosted", served by one that sets propagate_trace. It sends one request
+// to each, with the caller's trace context and baggage.
+func newTraceHarness(t *testing.T, logs io.Writer, setup func(*harness)) (hosted, selfHosted *upstream) {
+	t.Helper()
+	ok := func(w http.ResponseWriter, _ int, _ map[string]any) { completion(w, 1, 1) }
+	hosted, selfHosted = newUpstream(t, ok), newUpstream(t, ok)
+	token, digest, err := auth.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := startHarness(t, fmt.Sprintf(`
+providers:
+  hosted: {base_url: %q}
+  selfhosted: {base_url: %q, propagate_trace: true}
+models:
+  - {name: hosted, targets: [{provider: hosted, model: m}]}
+  - {name: selfhosted, targets: [{provider: selfhosted, model: m}]}
+keys:
+  - {name: test, sha256: %s}
+`, hosted.URL+"/v1", selfHosted.URL+"/v1", digest), nil, logs)
+	h.token = token
+	setup(h)
+	for _, model := range []string{"hosted", "selfhosted"} {
+		resp := h.post(t, "/v1/chat/completions", `{"model":"`+model+`","messages":[]}`,
+			"traceparent", callerTraceparent,
+			"tracestate", callerTracestate,
+			"baggage", "user.email=someone%40example.com,tenant=acme")
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: status %d", model, resp.StatusCode)
+		}
+	}
+	// A provider that doesn't opt in gets no trace headers at all.
+	_, hdr := hosted.last()
+	for _, name := range []string{"traceparent", "tracestate", "baggage"} {
+		if got := hdr.Get(name); got != "" {
+			t.Errorf("hosted provider got %s: %q", name, got)
+		}
+	}
+	// The caller's baggage never goes upstream.
+	if _, hdr := selfHosted.last(); hdr.Get("baggage") != "" {
+		t.Errorf("self-hosted provider got baggage: %q", hdr.Get("baggage"))
+	}
+	return hosted, selfHosted
+}
+
+// Without an OTLP exporter, the gateway's spans don't record and carry the
+// caller's span context, so a provider that opts in gets the caller's
+// traceparent as sent.
+func TestTraceContextOnlyForProvidersThatOptIn(t *testing.T) {
+	logs := &syncBuffer{}
+	_, selfHosted := newTraceHarness(t, logs, func(*harness) {})
+
+	_, hdr := selfHosted.last()
+	if got := hdr.Get("traceparent"); got != callerTraceparent {
+		t.Errorf("self-hosted traceparent = %q, want the caller's, %q", got, callerTraceparent)
+	}
+	if got := hdr.Get("tracestate"); got != callerTracestate {
+		t.Errorf("self-hosted tracestate = %q, want %q", got, callerTracestate)
+	}
+	// The access log still ties both requests to the caller's trace.
+	lines := logs.lines(t, "request")
+	if len(lines) != 2 {
+		t.Fatalf("got %d request log lines, want 2", len(lines))
+	}
+	for _, line := range lines {
+		if line["trace_id"] != callerTraceID {
+			t.Errorf("logged trace_id = %v, want the caller's, %s", line["trace_id"], callerTraceID)
+		}
+	}
+}
+
+// With spans exported, they still join the caller's trace, and a provider
+// that opts in gets the gateway's client span as its parent.
+func TestTraceContextWithExportedSpans(t *testing.T) {
+	spans := tracetest.NewSpanRecorder()
+	_, selfHosted := newTraceHarness(t, io.Discard, func(h *harness) {
+		h.gw.tracer = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)).Tracer("test")
+	})
+
+	var client sdktrace.ReadOnlySpan
+	servers := 0
+	for _, s := range spans.Ended() {
+		if got := s.SpanContext().TraceID().String(); got != callerTraceID {
+			t.Errorf("span %q is in trace %s, want the caller's, %s", s.Name(), got, callerTraceID)
+		}
+		switch s.SpanKind() {
+		case trace.SpanKindServer:
+			servers++
+			if p := s.Parent(); !p.IsRemote() || p.SpanID().String() != callerSpanID {
+				t.Errorf("server span's parent = %s (remote %v), want the caller's span %s", p.SpanID(), p.IsRemote(), callerSpanID)
+			}
+		case trace.SpanKindClient:
+			for _, kv := range s.Attributes() {
+				if kv.Key == "gen_ai.provider.name" && kv.Value.AsString() == "selfhosted" {
+					client = s
+				}
+			}
+		}
+	}
+	if servers != 2 || client == nil {
+		t.Fatalf("recorded %d server spans and self-hosted client span %v, want 2 and one", servers, client)
+	}
+	_, hdr := selfHosted.last()
+	want := "00-" + callerTraceID + "-" + client.SpanContext().SpanID().String() + "-01"
+	if got := hdr.Get("traceparent"); got != want {
+		t.Errorf("self-hosted traceparent = %q, want %q (the gateway's client span)", got, want)
+	}
+	if got := hdr.Get("tracestate"); got != callerTracestate {
+		t.Errorf("self-hosted tracestate = %q, want %q", got, callerTracestate)
 	}
 }
 

@@ -111,6 +111,16 @@ timed work. The benchmark is left as it was so its numbers compare with 2026-11-
 growth was there (that run took 607 s). The streaming and cache benchmarks use an upstream that
 keeps nothing.
 
+**Changed after this run: the log is now bounded.** `newUpstream`'s log holds at most 1,000
+requests: when it is full, it is emptied and filled again in the same arrays. This changes the
+test harness, not the gateway, and `BenchmarkOverhead` itself is unchanged. The fake upstream still
+decodes, copies and stores each request as before, so the work and the number of allocations per
+request are the same, and the results should stay comparable with both runs in this file. What
+goes away is the growth: the process should stay small, so the throughput runs should take far
+less than the 8 minutes above, and since they ran with the largest heap, they may also come out
+faster or with a narrower range. That is an expectation: the benchmark hasn't been run since the
+change.
+
 ## Gateway overhead (2026-11-04)
 
 How much latency Switchyard adds to a chat completion, measured against a local fake upstream

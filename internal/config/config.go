@@ -44,6 +44,11 @@ type Provider struct {
 	// Leave it empty for upstreams without auth, such as a local vLLM server.
 	APIKeyEnv string            `yaml:"api_key_env"`
 	Headers   map[string]string `yaml:"headers"`
+	// PropagateTrace sends the W3C trace context (traceparent and
+	// tracestate) with every request to this provider, so a self-hosted
+	// upstream's spans join the caller's trace. It is off by default so trace
+	// ids don't reach hosted providers. The caller's baggage is never sent.
+	PropagateTrace bool `yaml:"propagate_trace"`
 
 	APIKey string `yaml:"-"`
 }

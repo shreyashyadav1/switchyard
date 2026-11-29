@@ -39,3 +39,22 @@ All notable changes to this project are documented here. The format follows
   `switchyard_limits_unrecorded_spend_usd_total` and `switchyard_limits_store_duration_seconds`.
   The memory store stays the default; spend is now recorded only for keys with a budget, which
   were the only ones it was read for. Breakers and the cache stay per process.
+
+### Fixed
+
+- A non-streaming upstream response over 64 MiB is answered `502 upstream_response_too_large`
+  and counted in the new metric `switchyard_upstream_response_too_large_total`. Until now the
+  gateway relayed only the first 64 MiB, with the upstream's success status, and cached the
+  truncated body when the request was cacheable.
+
+### Security
+
+- Upstreams get the caller's W3C trace context (`traceparent`, `tracestate`) only when their
+  provider sets the new `propagate_trace: true`, meant for self-hosted servers. Until now every
+  upstream, hosted providers such as Groq included, received it, together with any W3C `baggage`
+  the caller sent. The caller's baggage is now never read or forwarded, to any provider, and the
+  propagator `serve` installs no longer handles baggage.
+- `golang.org/x/net` v0.59.0 → v0.62.0, the first release that fixes all seven advisories against
+  v0.59.0 (GO-2026-6603, GO-2026-6610, GO-2026-6611, GO-2026-6612, GO-2026-6617, GO-2026-6860,
+  GO-2026-6866); with it `golang.org/x/sys` v0.49.0 and `golang.org/x/text` v0.43.0. `go.mod`
+  now names `toolchain go1.26.11`, so CI builds and tests with Go 1.26.11 instead of 1.26.0.
