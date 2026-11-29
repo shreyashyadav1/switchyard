@@ -205,8 +205,11 @@ that drops them early (such as `allkeys-lru` under memory pressure) starts that 
   00:00 UTC; each day's counter expires an hour after it.
 
 **When Redis is unavailable.** Every Redis call has a deadline (`limits.redis.timeout`) and is
-not retried, so a slow or unreachable Redis adds at most that timeout per check instead of
-stalling requests. A failed check then follows `limits.redis.failure_mode`:
+not retried, so a slow or unreachable Redis adds at most that timeout per call instead of
+stalling requests. A request makes up to three calls: the rate limit and the budget check before
+it, and recording its spend after the response, before a non-streaming response is sent (so a
+client never sees a response whose cost isn't counted yet). A failed check then follows
+`limits.redis.failure_mode`:
 
 - `open` (the default) serves the request without the check that failed. The gateway exists to
   keep model traffic flowing (retries, fallbacks, breakers), and a Redis outage shouldn't turn

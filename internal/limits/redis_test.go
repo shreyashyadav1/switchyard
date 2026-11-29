@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -98,6 +99,11 @@ func TestRedisUnavailable(t *testing.T) {
 				if elapsed > 20*timeout {
 					t.Errorf("%s took %v with a %v timeout", op, elapsed, timeout)
 				}
+				// A stalled server must be given up on by the timeout, not
+				// by some faster failure that would hide a broken deadline.
+				if name == "stalled" && elapsed < timeout/2 {
+					t.Errorf("%s gave up after %v, before the %v timeout: %v", op, elapsed, timeout, err)
+				}
 				if strings.Contains(err.Error(), password) {
 					t.Errorf("%s error leaks the password: %v", op, err)
 				}
@@ -167,6 +173,17 @@ func TestRedisAuth(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), password) {
 		t.Errorf("error leaks the password: %v", err)
+	}
+}
+
+func TestMaskedErrorKeepsTheChain(t *testing.T) {
+	s := &Redis{password: password}
+	err := s.wrap("ping", fmt.Errorf("auth %s failed: %w", password, context.DeadlineExceeded))
+	if strings.Contains(err.Error(), password) {
+		t.Errorf("error leaks the password: %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Error("the masked error must still match the original with errors.Is")
 	}
 }
 
