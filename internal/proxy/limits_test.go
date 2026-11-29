@@ -406,9 +406,10 @@ func TestRedisDownFailClosed(t *testing.T) {
 	}
 }
 
-// A Redis that accepts connections and never answers must cost each request
-// at most the timeout per call, not stall it.
-func TestStalledRedisDoesNotStallRequests(t *testing.T) {
+// stalledRedis accepts connections and never answers, like a Redis that
+// hangs. It returns the address.
+func stalledRedis(t *testing.T) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -434,12 +435,46 @@ func TestStalledRedisDoesNotStallRequests(t *testing.T) {
 			c.Close()
 		}
 	})
+	return ln.Addr().String()
+}
 
+// When the request's own deadline ends a limits check, the client still gets
+// an answer: with failure_mode closed a 503, and with open the request goes
+// on and times out like any other.
+func TestRequestDeadlineDuringLimitsCheck(t *testing.T) {
+	addr := stalledRedis(t)
+	for _, tc := range []struct {
+		mode string
+		want int
+		code string
+	}{
+		{"open", http.StatusGatewayTimeout, "upstream_timeout"},
+		{"closed", http.StatusServiceUnavailable, "limits_unavailable"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			primary := newUpstream(t, func(w http.ResponseWriter, _ int, _ map[string]any) { completion(w, 1000, 0) })
+			both, _, keys := limitedKeys(t)
+			h := newHarnessEnv(t, primary, newUpstream(t, status(500)),
+				keys+"\nrequest_timeout: 100ms\nlimits: {store: redis, redis: {timeout: 5s, failure_mode: "+tc.mode+"}}",
+				map[string]string{"SWITCHYARD_REDIS_URL": "redis://" + addr}, &syncBuffer{})
+			h.token = both
+			resp := h.post(t, "/v1/chat/completions", chatBody)
+			if resp.StatusCode != tc.want || errorCode(t, resp) != tc.code {
+				t.Fatalf("status %d, want %d %s", resp.StatusCode, tc.want, tc.code)
+			}
+		})
+	}
+}
+
+// A Redis that accepts connections and never answers must cost each request
+// at most the timeout per call, not stall it.
+func TestStalledRedisDoesNotStallRequests(t *testing.T) {
+	addr := stalledRedis(t)
 	primary := newUpstream(t, func(w http.ResponseWriter, _ int, _ map[string]any) { completion(w, 1000, 0) })
 	both, _, keys := limitedKeys(t)
 	h := newHarnessEnv(t, primary, newUpstream(t, status(500)),
 		keys+"\nlimits: {store: redis, redis: {timeout: 50ms}}",
-		map[string]string{"SWITCHYARD_REDIS_URL": "redis://" + ln.Addr().String()}, &syncBuffer{})
+		map[string]string{"SWITCHYARD_REDIS_URL": "redis://" + addr}, &syncBuffer{})
 	h.token = both
 
 	start := time.Now()

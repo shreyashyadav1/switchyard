@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -138,9 +139,10 @@ func (g *Gateway) recordSpend(key string, usd float64) {
 // (failure_mode open) or answers 503 (closed). It returns whether the
 // request may go ahead.
 func (g *Gateway) storeFailed(ctx context.Context, w http.ResponseWriter, op, key string, err error) bool {
-	if ctx.Err() != nil {
-		// The client left or the request deadline passed: that says nothing
-		// about the store, and nobody is waiting for an answer.
+	if errors.Is(ctx.Err(), context.Canceled) {
+		// The client left: nobody is waiting for an answer, and it says
+		// nothing about the store. A passed request deadline is handled
+		// below, so the client still gets a response.
 		return false
 	}
 	if g.failOpen {
