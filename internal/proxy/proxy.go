@@ -50,6 +50,13 @@ const (
 	headerCost   = "X-Switchyard-Cost-Usd"
 )
 
+// traceContext reads the caller's W3C trace context (traceparent and
+// tracestate), so the gateway's spans join the caller's trace, and writes it
+// to providers that set propagate_trace. It is used instead of the global
+// propagator so that the caller's baggage is never read, and so never sent
+// upstream: it can hold arbitrary data, and the gateway has no use for it.
+var traceContext = propagation.TraceContext{}
+
 // Gateway serves the OpenAI-compatible API.
 type Gateway struct {
 	cfg    *config.Config
@@ -186,7 +193,7 @@ func (g *Gateway) forward(endpoint string) http.HandlerFunc {
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := g.now()
-		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		ctx := traceContext.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 		ctx, span := g.tracer.Start(ctx, "POST /v1"+endpoint, trace.WithSpanKind(trace.SpanKindServer))
 		defer span.End()
 		ctx, cancel := context.WithTimeout(ctx, g.cfg.RequestTimeout)
@@ -446,7 +453,12 @@ func (g *Gateway) attempt(ctx context.Context, operation, endpoint string, t con
 	for k, v := range p.Headers {
 		req.Header.Set(k, v)
 	}
-	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
+	// Only upstreams that opt in, such as a self-hosted model server that
+	// exports its own spans, get the trace context: sent to a hosted provider,
+	// it would hand the caller's trace ids to a third party.
+	if p.PropagateTrace {
+		traceContext.Inject(ctx, propagation.HeaderCarrier(req.Header))
+	}
 
 	resp, err := g.client.Do(req)
 	if err != nil {

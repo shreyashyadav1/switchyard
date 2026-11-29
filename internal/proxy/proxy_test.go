@@ -16,8 +16,9 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/shreyashyadav1/switchyard/internal/auth"
 	"github.com/shreyashyadav1/switchyard/internal/config"
@@ -106,6 +107,15 @@ retry: {max_attempts: 2, base_delay: 10ms, max_delay: 1s}
 keys:
   - {name: test, sha256: %s}
 %s`, primary.URL+"/v1", secondary.URL+"/v1/", digest, extra)
+	h := startHarness(t, yaml, env, logs)
+	h.token = token
+	return h
+}
+
+// startHarness starts a gateway with the given YAML config. PRIMARY_KEY is
+// set in its environment, along with env.
+func startHarness(t testing.TB, yaml string, env map[string]string, logs io.Writer) *harness {
+	t.Helper()
 	cfg, err := config.Parse([]byte(yaml), func(k string) (string, bool) {
 		if k == "PRIMARY_KEY" {
 			return "sk-primary", true
@@ -116,7 +126,7 @@ keys:
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{token: token}
+	h := &harness{}
 	h.gw, err = New(cfg, telemetry.NewMetrics(), slog.New(slog.NewJSONHandler(logs, nil)))
 	if err != nil {
 		t.Fatal(err)
@@ -631,16 +641,125 @@ func TestRequestValidation(t *testing.T) {
 	}
 }
 
-func TestTraceContextPropagates(t *testing.T) {
-	otel.SetTextMapPropagator(propagation.TraceContext{})
-	primary := newUpstream(t, func(w http.ResponseWriter, _ int, _ map[string]any) { completion(w, 1, 1) })
-	h := newHarness(t, primary, newUpstream(t, status(500)), "")
+// The trace context and baggage an instrumented caller sends.
+const (
+	callerTraceID     = "4bf92f3577b34da6a3ce929d0e0e4736"
+	callerSpanID      = "00f067aa0ba902b7"
+	callerTraceparent = "00-" + callerTraceID + "-" + callerSpanID + "-01"
+	callerTracestate  = "vendor=opaque"
+)
 
-	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
-	h.post(t, "/v1/chat/completions", chatBody, "traceparent", "00-"+traceID+"-00f067aa0ba902b7-01")
-	_, hdr := primary.last()
-	if got := hdr.Get("traceparent"); !strings.Contains(got, traceID) {
-		t.Errorf("upstream traceparent = %q, want trace id %s", got, traceID)
+// newTraceHarness starts a gateway with two models: "hosted", served by a
+// provider with default settings, as a hosted API such as Groq would be, and
+// "selfhosted", served by one that sets propagate_trace. It sends one request
+// to each, with the caller's trace context and baggage.
+func newTraceHarness(t *testing.T, logs io.Writer, setup func(*harness)) (hosted, selfHosted *upstream) {
+	t.Helper()
+	ok := func(w http.ResponseWriter, _ int, _ map[string]any) { completion(w, 1, 1) }
+	hosted, selfHosted = newUpstream(t, ok), newUpstream(t, ok)
+	token, digest, err := auth.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := startHarness(t, fmt.Sprintf(`
+providers:
+  hosted: {base_url: %q}
+  selfhosted: {base_url: %q, propagate_trace: true}
+models:
+  - {name: hosted, targets: [{provider: hosted, model: m}]}
+  - {name: selfhosted, targets: [{provider: selfhosted, model: m}]}
+keys:
+  - {name: test, sha256: %s}
+`, hosted.URL+"/v1", selfHosted.URL+"/v1", digest), nil, logs)
+	h.token = token
+	setup(h)
+	for _, model := range []string{"hosted", "selfhosted"} {
+		resp := h.post(t, "/v1/chat/completions", `{"model":"`+model+`","messages":[]}`,
+			"traceparent", callerTraceparent,
+			"tracestate", callerTracestate,
+			"baggage", "user.email=someone%40example.com,tenant=acme")
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: status %d", model, resp.StatusCode)
+		}
+	}
+	// A provider that doesn't opt in gets no trace headers at all.
+	_, hdr := hosted.last()
+	for _, name := range []string{"traceparent", "tracestate", "baggage"} {
+		if got := hdr.Get(name); got != "" {
+			t.Errorf("hosted provider got %s: %q", name, got)
+		}
+	}
+	// The caller's baggage never goes upstream.
+	if _, hdr := selfHosted.last(); hdr.Get("baggage") != "" {
+		t.Errorf("self-hosted provider got baggage: %q", hdr.Get("baggage"))
+	}
+	return hosted, selfHosted
+}
+
+// Without an OTLP exporter, the gateway's spans don't record and carry the
+// caller's span context, so a provider that opts in gets the caller's
+// traceparent as sent.
+func TestTraceContextOnlyForProvidersThatOptIn(t *testing.T) {
+	logs := &syncBuffer{}
+	_, selfHosted := newTraceHarness(t, logs, func(*harness) {})
+
+	_, hdr := selfHosted.last()
+	if got := hdr.Get("traceparent"); got != callerTraceparent {
+		t.Errorf("self-hosted traceparent = %q, want the caller's, %q", got, callerTraceparent)
+	}
+	if got := hdr.Get("tracestate"); got != callerTracestate {
+		t.Errorf("self-hosted tracestate = %q, want %q", got, callerTracestate)
+	}
+	// The access log still ties both requests to the caller's trace.
+	lines := logs.lines(t, "request")
+	if len(lines) != 2 {
+		t.Fatalf("got %d request log lines, want 2", len(lines))
+	}
+	for _, line := range lines {
+		if line["trace_id"] != callerTraceID {
+			t.Errorf("logged trace_id = %v, want the caller's, %s", line["trace_id"], callerTraceID)
+		}
+	}
+}
+
+// With spans exported, they still join the caller's trace, and a provider
+// that opts in gets the gateway's client span as its parent.
+func TestTraceContextWithExportedSpans(t *testing.T) {
+	spans := tracetest.NewSpanRecorder()
+	_, selfHosted := newTraceHarness(t, io.Discard, func(h *harness) {
+		h.gw.tracer = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)).Tracer("test")
+	})
+
+	var client sdktrace.ReadOnlySpan
+	servers := 0
+	for _, s := range spans.Ended() {
+		if got := s.SpanContext().TraceID().String(); got != callerTraceID {
+			t.Errorf("span %q is in trace %s, want the caller's, %s", s.Name(), got, callerTraceID)
+		}
+		switch s.SpanKind() {
+		case trace.SpanKindServer:
+			servers++
+			if p := s.Parent(); !p.IsRemote() || p.SpanID().String() != callerSpanID {
+				t.Errorf("server span's parent = %s (remote %v), want the caller's span %s", p.SpanID(), p.IsRemote(), callerSpanID)
+			}
+		case trace.SpanKindClient:
+			for _, kv := range s.Attributes() {
+				if kv.Key == "gen_ai.provider.name" && kv.Value.AsString() == "selfhosted" {
+					client = s
+				}
+			}
+		}
+	}
+	if servers != 2 || client == nil {
+		t.Fatalf("recorded %d server spans and self-hosted client span %v, want 2 and one", servers, client)
+	}
+	_, hdr := selfHosted.last()
+	want := "00-" + callerTraceID + "-" + client.SpanContext().SpanID().String() + "-01"
+	if got := hdr.Get("traceparent"); got != want {
+		t.Errorf("self-hosted traceparent = %q, want %q (the gateway's client span)", got, want)
+	}
+	if got := hdr.Get("tracestate"); got != callerTracestate {
+		t.Errorf("self-hosted tracestate = %q, want %q", got, callerTracestate)
 	}
 }
 

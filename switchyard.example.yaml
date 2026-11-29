@@ -12,6 +12,9 @@ providers:
   # A self-hosted OpenAI-compatible server, such as vLLM, needs no key.
   local:
     base_url: http://localhost:8000/v1
+    # Send it the caller's W3C trace context, so its spans join the trace. Leave this off for
+    # hosted providers such as Groq, or they get your trace ids. Baggage is never sent.
+    propagate_trace: true
 
 models:
   # Clients send "model": "gpt-oss-120b". Groq serves it; OpenRouter takes

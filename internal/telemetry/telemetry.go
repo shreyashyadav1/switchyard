@@ -101,8 +101,13 @@ func NewMetrics() *Metrics {
 // SetupTracing installs the W3C trace-context propagator and, when
 // OTEL_EXPORTER_OTLP_ENDPOINT or OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is set,
 // an OTLP/HTTP exporter. The returned function flushes and stops it.
+//
+// The propagator leaves W3C baggage out: a caller's baggage can hold
+// arbitrary data and must not travel further. The gateway's own handler
+// doesn't use the global propagator (see proxy.traceContext); this one is
+// for any library that does.
 func SetupTracing(ctx context.Context, version string) (func(context.Context) error, error) {
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
+	otel.SetTextMapPropagator(propagation.TraceContext{})
 	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") == "" && os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") == "" {
 		return func(context.Context) error { return nil }, nil
 	}

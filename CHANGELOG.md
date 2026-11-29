@@ -39,3 +39,11 @@ All notable changes to this project are documented here. The format follows
   `switchyard_limits_unrecorded_spend_usd_total` and `switchyard_limits_store_duration_seconds`.
   The memory store stays the default; spend is now recorded only for keys with a budget, which
   were the only ones it was read for. Breakers and the cache stay per process.
+
+### Security
+
+- Upstreams get the caller's W3C trace context (`traceparent`, `tracestate`) only when their
+  provider sets the new `propagate_trace: true`, meant for self-hosted servers. Until now every
+  upstream, hosted providers such as Groq included, received it, together with any W3C `baggage`
+  the caller sent. The caller's baggage is now never read or forwarded, to any provider, and the
+  propagator `serve` installs no longer handles baggage.
