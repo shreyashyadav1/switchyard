@@ -11,7 +11,8 @@ import (
 )
 
 // clock is a fake clock. When it has a miniredis server, moving the clock
-// moves the server's clock too, so key TTLs run on the same time.
+// moves the server's clock too, so token refills (which use the server's
+// TIME) and key TTLs run on the same time.
 type clock struct {
 	mu sync.Mutex
 	t  time.Time
@@ -205,22 +206,19 @@ func testNeverFails(t *testing.T, s Store) {
 func TestRedisReplicasShareLimits(t *testing.T) {
 	mr := miniredis.RunT(t)
 	frozen := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
-	now := func() time.Time { return frozen } // no refill during the test
+	mr.SetTime(frozen) // Redis time stands still: no refill during the test
+	now := func() time.Time { return frozen }
 	replicas := []*Redis{
 		newRedisStore(t, "redis://"+mr.Addr(), "test:", now),
 		newRedisStore(t, "redis://"+mr.Addr(), "test:", now),
 	}
-	testReplicasShareLimits(t, replicas[0], replicas[1])
+	// 1600 attempts for 500 tokens.
+	testReplicasShareLimits(t, replicas[0], replicas[1], 500, 32, 50)
 }
 
-func testReplicasShareLimits(t *testing.T, a, b Store) {
+func testReplicasShareLimits(t *testing.T, a, b Store, rpm, goroutines, perG int) {
 	ctx := context.Background()
-	const (
-		rpm        = 500
-		goroutines = 32
-		perG       = 50 // 1600 attempts for 500 tokens
-		cost       = 0.125
-	)
+	const cost = 0.125
 	var allowed, errs sync.Map
 	var wg sync.WaitGroup
 	for g := range goroutines {
@@ -258,7 +256,7 @@ func testReplicasShareLimits(t *testing.T, a, b Store) {
 	if total != rpm {
 		t.Errorf("replicas let %d requests through, want exactly %d", total, rpm)
 	}
-	want := goroutines * perG * cost
+	want := float64(goroutines*perG) * cost
 	for _, s := range []Store{a, b} {
 		got, err := s.Spent(ctx, "shared")
 		if err != nil {
@@ -316,25 +314,83 @@ func TestRedisKeysExpire(t *testing.T) {
 	}
 }
 
-// A lagging replica (its clock behind the others) can't add tokens by
-// moving a bucket's refill time backwards.
-func TestRedisClockSkewDoesNotMintTokens(t *testing.T) {
+// Refills follow the Redis server's clock, so a replica whose own clock is
+// far off neither holds refills back for the others nor gets extra tokens.
+func TestRedisRefillUsesServerTime(t *testing.T) {
 	ctx := context.Background()
 	mr := miniredis.RunT(t)
 	t0 := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
-	ahead := newRedisStore(t, "redis://"+mr.Addr(), "", func() time.Time { return t0 })
-	behind := newRedisStore(t, "redis://"+mr.Addr(), "", func() time.Time { return t0.Add(-30 * time.Second) })
+	mr.SetTime(t0)
+	fast := newRedisStore(t, "redis://"+mr.Addr(), "", func() time.Time { return t0.Add(10 * time.Minute) })
+	normal := newRedisStore(t, "redis://"+mr.Addr(), "", func() time.Time { return t0 })
 
-	for range 2 {
-		if ok, _, _ := ahead.Allow(ctx, "k", 2); !ok {
-			t.Fatal("burst of 2 should pass")
+	for i := range 60 {
+		if ok, _, err := fast.Allow(ctx, "k", 60); !ok || err != nil {
+			t.Fatalf("request %d of the burst: %v %v", i, ok, err)
 		}
 	}
-	if ok, _, _ := behind.Allow(ctx, "k", 2); ok {
-		t.Error("a replica 30s behind must not see a refill")
+	ok, wait, _ := fast.Allow(ctx, "k", 60)
+	if ok || wait != time.Second {
+		t.Errorf("empty bucket: ok %v wait %v, want false 1s whatever the replica's clock", ok, wait)
 	}
-	if ok, _, _ := ahead.Allow(ctx, "k", 2); ok {
-		t.Error("the bucket is still empty")
+
+	mr.SetTime(t0.Add(10 * time.Second)) // ten tokens at 60 rpm
+	allowed := 0
+	for range 20 {
+		if ok, _, _ := normal.Allow(ctx, "k", 60); ok {
+			allowed++
+		}
+	}
+	if allowed != 10 {
+		t.Errorf("after 10s of server time: %d allowed, want 10", allowed)
+	}
+}
+
+// If the server's clock goes back (a failover to a replica whose clock is
+// behind), a bucket's refill time stays where it was: no tokens are taken
+// away for time that already passed, and none are added twice later.
+func TestRedisServerClockGoingBack(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	t0 := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	mr.SetTime(t0)
+	s := newRedisStore(t, "redis://"+mr.Addr(), "", nil)
+
+	if ok, _, _ := s.Allow(ctx, "k", 60); !ok {
+		t.Fatal("first request")
+	}
+	mr.SetTime(t0.Add(time.Minute)) // refills to capacity; the excess is dropped
+	if ok, _, _ := s.Allow(ctx, "k", 60); !ok {
+		t.Fatal("second request")
+	}
+	mr.SetTime(t0.Add(30 * time.Second)) // the clock goes back 30s
+	allowed := 0
+	for range 100 {
+		if ok, _, _ := s.Allow(ctx, "k", 60); ok {
+			allowed++
+		}
+	}
+	if allowed != 59 {
+		t.Errorf("after the clock went back: %d allowed, want the 59 tokens left", allowed)
+	}
+}
+
+// The day of a spend counter is the UTC day, whatever the gateway's time
+// zone.
+func TestRedisDayIsUTC(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	est := time.FixedZone("EST", -5*60*60)
+	local := time.Date(2026, 11, 29, 21, 0, 0, 0, est) // 02:00 UTC on the 30th
+	s := newRedisStore(t, "redis://"+mr.Addr(), "", func() time.Time { return local })
+	if err := s.Add(ctx, "k", 1); err != nil {
+		t.Fatal(err)
+	}
+	if !mr.Exists("spend:2026-11-30:k") {
+		t.Errorf("keys = %v, want spend:2026-11-30:k", mr.Keys())
+	}
+	if ttl := mr.TTL("spend:2026-11-30:k"); ttl != 22*time.Hour+spendGrace {
+		t.Errorf("TTL = %v, want 23h (22h to midnight UTC plus grace)", ttl)
 	}
 }
 
@@ -360,22 +416,24 @@ func TestRedactURL(t *testing.T) {
 }
 
 // Lowering a key's limit in a rolling deploy must take effect at once, even
-// when the replica with the new limit lags the one that last refilled the
-// bucket: its tokens are capped at the new capacity, and the bucket must not
-// be deleted (which would hand out a full new bucket).
-func TestRedisLoweredLimitWithLaggingClock(t *testing.T) {
+// when the call comes in at or before the bucket's last refill time (the
+// same microsecond, or after the server's clock went back): its tokens are
+// capped at the new capacity, and the bucket must not be deleted, which
+// would hand out a full new one.
+func TestRedisLoweredLimitAppliesAtOnce(t *testing.T) {
 	ctx := context.Background()
 	mr := miniredis.RunT(t)
 	t0 := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
-	old := newRedisStore(t, "redis://"+mr.Addr(), "", func() time.Time { return t0 })
-	lagging := newRedisStore(t, "redis://"+mr.Addr(), "", func() time.Time { return t0.Add(-50 * time.Millisecond) })
+	mr.SetTime(t0)
+	s := newRedisStore(t, "redis://"+mr.Addr(), "", nil)
 
-	if ok, _, err := old.Allow(ctx, "k", 100); !ok || err != nil {
+	if ok, _, err := s.Allow(ctx, "k", 100); !ok || err != nil {
 		t.Fatalf("allow at 100 rpm: %v %v", ok, err)
 	}
+	mr.SetTime(t0.Add(-50 * time.Millisecond))
 	allowed := 0
 	for range 20 {
-		ok, _, err := lagging.Allow(ctx, "k", 10)
+		ok, _, err := s.Allow(ctx, "k", 10)
 		if err != nil {
 			t.Fatal(err)
 		}

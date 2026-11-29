@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -16,17 +18,24 @@ import (
 // allowScript is the token bucket of package ratelimit, run inside Redis so
 // that reading a bucket, refilling it and taking a token is one atomic step
 // for every replica. The bucket is a hash: t is the token count and ts the
-// time of the last refill in microseconds, from the caller's clock (ARGV[2]).
-// ts never moves backwards, so a replica whose clock lags a little can delay
-// a refill but never add tokens. Tokens are capped at the caller's capacity
-// on every call, so a lowered limit applies at once. A missing key is a full
-// bucket, so the key may expire once the bucket would have refilled.
+// time of the last refill in microseconds.
 //
-// KEYS[1] bucket; ARGV[1] capacity (requests per minute); ARGV[2] now in µs.
+// Time comes from the Redis server (TIME), not from the replicas, so their
+// clocks don't matter: a replica whose clock runs fast can't hold refills
+// back for the others, and one that jumps forward can't get a burst. ts
+// never moves backwards, so a failover to a server whose clock is behind can
+// delay refills by the difference but can't add tokens. Tokens are capped at
+// the caller's capacity on every call, so a lowered limit applies at once. A
+// missing key is a full bucket, so the key may expire once the bucket would
+// have refilled. TIME before a write needs effects replication, the default
+// since Redis 5.
+//
+// KEYS[1] bucket; ARGV[1] capacity (requests per minute).
 // Returns {1, 0} when a token was taken, or {0, µs until the next token}.
 var allowScript = redis.NewScript(`
 local capacity = tonumber(ARGV[1])
-local now = tonumber(ARGV[2])
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000000 + tonumber(t[2])
 local state = redis.call('HMGET', KEYS[1], 't', 'ts')
 local tokens = tonumber(state[1])
 local last = tonumber(state[2])
@@ -75,7 +84,9 @@ type RedisOptions struct {
 	KeyPrefix string
 	// Timeout bounds each call, connecting included.
 	Timeout time.Duration
-	// Now is the clock for token refills and the UTC day (time.Now when nil).
+	// Now is the clock that picks the UTC day for spend (time.Now when nil),
+	// the gateway's clock as with the in-memory ledger. Token refills use the
+	// Redis server's clock.
 	Now func() time.Time
 }
 
@@ -88,6 +99,7 @@ type Redis struct {
 	timeout  time.Duration
 	now      func() time.Time
 	password string
+	tls      string
 }
 
 // NewRedis returns a Redis store. It doesn't connect: connections are opened
@@ -107,17 +119,26 @@ func NewRedis(o RedisOptions) (*Redis, error) {
 	opts.WriteTimeout = o.Timeout
 	opts.PoolTimeout = o.Timeout
 	opts.ContextTimeoutEnabled = true
-	// No retries: one more attempt would double the worst-case wait, and the
-	// gateway already has a policy (fail open or closed) for a failed call.
+	// No retries. One more attempt would double the worst-case wait, and a
+	// retry after a reply was lost would run the spend script twice and
+	// count the spend twice. The gateway has a policy (fail open or closed)
+	// for a failed call instead.
 	opts.MaxRetries = -1
 	opts.DialerRetries = 1
-	// RESP2 and no CLIENT SETINFO or maintenance notifications on connect:
-	// nothing here needs them, and they cost round trips on every new
-	// connection.
+	// RESP2, and no CLIENT SETINFO or maintenance notifications on connect
+	// (go-redis still sends HELLO): nothing here needs them, and they cost
+	// round trips on every new connection.
 	opts.Protocol = 2
 	opts.DisableIdentity = true
 	opts.MaintNotificationsConfig = &maintnotifications.Config{Mode: maintnotifications.ModeDisabled}
 
+	tls := TLSOff
+	if opts.TLSConfig != nil {
+		tls = TLSOn
+		if opts.TLSConfig.InsecureSkipVerify {
+			tls = TLSUnverified
+		}
+	}
 	now := o.Now
 	if now == nil {
 		now = time.Now
@@ -128,8 +149,22 @@ func NewRedis(o RedisOptions) (*Redis, error) {
 		timeout:  o.Timeout,
 		now:      now,
 		password: opts.Password,
+		tls:      tls,
 	}, nil
 }
+
+// TLS settings, as Redis.TLS reports them.
+const (
+	TLSOff = "off"
+	TLSOn  = "on"
+	// TLSUnverified is a rediss:// URL with skip_verify=true: encrypted, but
+	// the server's certificate isn't checked.
+	TLSUnverified = "on, certificate not verified"
+)
+
+// TLS describes the connection's TLS for logs: TLSOff, TLSOn or
+// TLSUnverified.
+func (s *Redis) TLS() string { return s.tls }
 
 // Allow implements Store.
 func (s *Redis) Allow(ctx context.Context, key string, rpm int) (bool, time.Duration, error) {
@@ -138,8 +173,7 @@ func (s *Redis) Allow(ctx context.Context, key string, rpm int) (bool, time.Dura
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	res, err := allowScript.Run(ctx, s.client, []string{s.bucketKey(key)},
-		rpm, s.now().UnixMicro()).Int64Slice()
+	res, err := allowScript.Run(ctx, s.client, []string{s.bucketKey(key)}, rpm).Int64Slice()
 	if err != nil {
 		return false, 0, s.wrap("rate limit", err)
 	}
@@ -216,6 +250,47 @@ func (s *Redis) wrap(op string, err error) error {
 		return &maskedError{msg: strings.ReplaceAll(msg, s.password, "xxxxx"), err: wrapped}
 	}
 	return wrapped
+}
+
+// NotRecorded reports whether a failed Add certainly didn't record the
+// spend: Redis answered with an error, or the command was never sent (no
+// connection could be made or taken from the pool). Any other failure, such
+// as a timeout or a connection dropped while waiting for the reply, leaves
+// the outcome unknown: Redis may have run the script.
+func NotRecorded(err error) bool {
+	var reply redis.Error
+	if errors.As(err, &reply) {
+		return true
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return true
+	}
+	return errors.Is(err, redis.ErrPoolTimeout) || errors.Is(err, redis.ErrClosed)
+}
+
+// SetClientLogger sends go-redis's own log lines, plain text on stderr by
+// default, to log at warn level, with the password from url masked. It
+// changes a process-wide setting, so call it once at startup.
+func SetClientLogger(log *slog.Logger, url string) {
+	var password string
+	if opts, err := redis.ParseURL(url); err == nil {
+		password = opts.Password
+	}
+	redis.SetLogger(clientLogger{log: log, password: password})
+}
+
+type clientLogger struct {
+	log      *slog.Logger
+	password string
+}
+
+func (l clientLogger) Printf(_ context.Context, format string, v ...any) {
+	msg := fmt.Sprintf(format, v...)
+	if l.password != "" {
+		msg = strings.ReplaceAll(msg, l.password, "xxxxx")
+	}
+	l.log.Warn("redis client", slog.String("detail", msg))
 }
 
 // maskedError has a message with the password masked; errors.Is and
