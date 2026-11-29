@@ -235,8 +235,10 @@ func BenchmarkCache(b *testing.B) {
 	})
 }
 
-// newQuietUpstream is newUpstream without the request log, which would keep
-// every request of a long benchmark run in memory.
+// newQuietUpstream is newUpstream without the request log, for the streaming
+// and cache benchmarks. BenchmarkOverhead keeps newUpstream, whose log is
+// bounded, so the work its upstream does per request is what it was in
+// earlier runs.
 func newQuietUpstream(b *testing.B, respond func(w http.ResponseWriter, call int, body map[string]any)) *upstream {
 	u := &upstream{respond: respond}
 	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

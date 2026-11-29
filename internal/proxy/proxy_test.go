@@ -26,7 +26,14 @@ import (
 	"github.com/shreyashyadav1/switchyard/internal/telemetry"
 )
 
-// upstream is a fake OpenAI-compatible provider that records what it got.
+// upstreamLogSize bounds an upstream's request log. Tests send a few dozen
+// requests at most; BenchmarkOverhead sends millions, and keeping them all
+// grew its process to about 3 GB.
+const upstreamLogSize = 1000
+
+// upstream is a fake OpenAI-compatible provider that records what it got:
+// the body, headers and path of each request, in a log that holds at most
+// upstreamLogSize requests and then starts over.
 type upstream struct {
 	*httptest.Server
 	calls   atomic.Int32
@@ -44,6 +51,14 @@ func newUpstream(t testing.TB, respond func(w http.ResponseWriter, call int, bod
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		n := int(u.calls.Add(1))
 		u.mu.Lock()
+		if len(u.bodies) == upstreamLogSize {
+			// Start over, reusing the arrays: each request is still decoded,
+			// copied and stored as before, but the log stops growing.
+			clear(u.bodies)
+			clear(u.headers)
+			clear(u.paths)
+			u.bodies, u.headers, u.paths = u.bodies[:0], u.headers[:0], u.paths[:0]
+		}
 		u.bodies = append(u.bodies, body)
 		u.headers = append(u.headers, r.Header.Clone())
 		u.paths = append(u.paths, r.URL.Path)
