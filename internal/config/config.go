@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"gopkg.in/yaml.v3"
 )
 
@@ -26,6 +27,7 @@ type Config struct {
 	Cache          Cache               `yaml:"cache"`
 	Retry          Retry               `yaml:"retry"`
 	Breaker        Breaker             `yaml:"breaker"`
+	Limits         Limits              `yaml:"limits"`
 	// UpstreamTimeout bounds the wait for an upstream's response headers.
 	UpstreamTimeout time.Duration `yaml:"upstream_timeout"`
 	// RequestTimeout bounds a whole client request, including retries,
@@ -99,6 +101,51 @@ type Breaker struct {
 	Cooldown         time.Duration `yaml:"cooldown"`
 }
 
+// Limit stores.
+const (
+	StoreMemory = "memory"
+	StoreRedis  = "redis"
+)
+
+// Failure modes for the Redis store.
+const (
+	FailOpen   = "open"
+	FailClosed = "closed"
+)
+
+// DefaultRedisURLEnv is the environment variable read for the Redis URL when
+// limits.redis.url_env is not set.
+const DefaultRedisURLEnv = "SWITCHYARD_REDIS_URL"
+
+// Limits says where per-key rate-limit and daily-budget state lives.
+type Limits struct {
+	// Store is "memory" (the default), which keeps the state in each process,
+	// or "redis", which shares it between every replica.
+	Store string `yaml:"store"`
+	// Redis is used only when Store is "redis".
+	Redis *Redis `yaml:"redis"`
+}
+
+// Redis configures the shared limits store.
+type Redis struct {
+	// URLEnv names the environment variable that holds the redis://,
+	// rediss:// or unix:// URL, so a password never sits in the config file.
+	URLEnv string `yaml:"url_env"`
+	// KeyPrefix starts every key the gateway writes, so several gateways (or
+	// other applications) can share one Redis database.
+	KeyPrefix string `yaml:"key_prefix"`
+	// Timeout bounds each Redis call, including connecting and waiting for a
+	// pooled connection.
+	Timeout time.Duration `yaml:"timeout"`
+	// FailureMode decides what happens to a request when Redis doesn't answer
+	// within Timeout: "open" serves it without the check that failed, "closed"
+	// rejects it with 503.
+	FailureMode string `yaml:"failure_mode"`
+
+	// URL is read from URLEnv. It may hold a password: never log it as is.
+	URL string `yaml:"-"`
+}
+
 // Load reads, defaults and validates the file at path, and resolves provider
 // keys from the environment.
 func Load(path string) (*Config, error) {
@@ -132,7 +179,35 @@ func Parse(data []byte, lookupEnv func(string) (string, bool)) (*Config, error) 
 		p.APIKey = key
 		c.Providers[name] = p
 	}
+	if r := c.Limits.Redis; c.Limits.Store == StoreRedis {
+		raw, ok := lookupEnv(r.URLEnv)
+		if !ok || raw == "" {
+			return nil, fmt.Errorf("limits.redis: environment variable %s is not set", r.URLEnv)
+		}
+		if err := checkRedisURL(raw); err != nil {
+			return nil, fmt.Errorf("limits.redis: %s: %w", r.URLEnv, err)
+		}
+		r.URL = raw
+	}
 	return &c, nil
+}
+
+// checkRedisURL reports whether go-redis can use raw. Its errors never quote
+// the URL, which may hold a password: url.Parse's errors repeat the whole
+// string, and go-redis's can repeat part of a password that wasn't
+// percent-encoded.
+func checkRedisURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("not a valid URL; percent-encode special characters in the password")
+	}
+	if u.Scheme != "redis" && u.Scheme != "rediss" && u.Scheme != "unix" {
+		return errors.New("the URL scheme must be redis, rediss or unix")
+	}
+	if _, err := redis.ParseURL(raw); err != nil {
+		return errors.New("not a valid Redis URL (redis://user:password@host:port/db); percent-encode special characters in the password")
+	}
+	return nil
 }
 
 func (c *Config) applyDefaults() {
@@ -162,6 +237,27 @@ func (c *Config) applyDefaults() {
 	}
 	if c.MaxBodyBytes == 0 {
 		c.MaxBodyBytes = 4 << 20
+	}
+	if c.Limits.Store == "" {
+		c.Limits.Store = StoreMemory
+	}
+	if c.Limits.Store == StoreRedis {
+		if c.Limits.Redis == nil {
+			c.Limits.Redis = &Redis{}
+		}
+		r := c.Limits.Redis
+		if r.URLEnv == "" {
+			r.URLEnv = DefaultRedisURLEnv
+		}
+		if r.KeyPrefix == "" {
+			r.KeyPrefix = "switchyard:"
+		}
+		if r.Timeout == 0 {
+			r.Timeout = 100 * time.Millisecond
+		}
+		if r.FailureMode == "" {
+			r.FailureMode = FailOpen
+		}
 	}
 	if c.Cache.Enabled {
 		if c.Cache.TTL == 0 {
@@ -241,6 +337,24 @@ func (c *Config) validate() error {
 	}
 	if c.Cache.Enabled && c.Cache.MaxEntries < 0 {
 		errs = append(errs, errors.New("cache.max_entries cannot be negative"))
+	}
+	switch c.Limits.Store {
+	case StoreMemory:
+		if c.Limits.Redis != nil {
+			// Settings that would be silently ignored make it look as if
+			// replicas share limits when they don't.
+			errs = append(errs, errors.New("limits.redis is set but limits.store is not redis"))
+		}
+	case StoreRedis:
+		r := c.Limits.Redis
+		if r.Timeout < 0 {
+			errs = append(errs, errors.New("limits.redis.timeout cannot be negative"))
+		}
+		if r.FailureMode != FailOpen && r.FailureMode != FailClosed {
+			errs = append(errs, fmt.Errorf("limits.redis.failure_mode must be open or closed, not %q", r.FailureMode))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("limits.store must be memory or redis, not %q", c.Limits.Store))
 	}
 	return errors.Join(errs...)
 }

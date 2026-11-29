@@ -122,3 +122,84 @@ breaker: {failure_threshold: -1}
 		})
 	}
 }
+
+const minimal = `
+providers: {p: {base_url: "http://x"}}
+models: [{name: m, targets: [{provider: p, model: x}]}]
+allow_anonymous: true
+`
+
+func TestParseLimits(t *testing.T) {
+	cfg, err := Parse([]byte(minimal), env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Limits.Store != StoreMemory || cfg.Limits.Redis != nil {
+		t.Errorf("the default store should be memory: %+v", cfg.Limits)
+	}
+
+	url := "rediss://gateway:s3cret@cache.example.com:6380/2"
+	cfg, err = Parse([]byte(minimal+"limits: {store: redis}"), env(map[string]string{"SWITCHYARD_REDIS_URL": url}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Redis{URLEnv: "SWITCHYARD_REDIS_URL", KeyPrefix: "switchyard:", Timeout: 100 * time.Millisecond,
+		FailureMode: FailOpen, URL: url}
+	if r := cfg.Limits.Redis; r == nil || *r != want {
+		t.Errorf("redis defaults = %+v, want %+v", r, want)
+	}
+
+	cfg, err = Parse([]byte(minimal+`
+limits:
+  store: redis
+  redis: {url_env: CACHE_URL, key_prefix: "gw-eu:", timeout: 25ms, failure_mode: closed}
+`), env(map[string]string{"CACHE_URL": "redis://localhost:6379"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = Redis{URLEnv: "CACHE_URL", KeyPrefix: "gw-eu:", Timeout: 25 * time.Millisecond,
+		FailureMode: FailClosed, URL: "redis://localhost:6379"}
+	if r := cfg.Limits.Redis; *r != want {
+		t.Errorf("redis = %+v, want %+v", r, want)
+	}
+}
+
+func TestParseRejectsBadLimits(t *testing.T) {
+	const password = "s3cret-pw"
+	withURL := func(u string) map[string]string { return map[string]string{"SWITCHYARD_REDIS_URL": u} }
+	cases := map[string]struct {
+		limits string
+		env    map[string]string
+		want   string
+	}{
+		"unknown store": {"limits: {store: memcached}", nil, "limits.store must be memory or redis"},
+		"url not set":   {"limits: {store: redis}", nil, "SWITCHYARD_REDIS_URL is not set"},
+		"url empty":     {"limits: {store: redis}", withURL(""), "SWITCHYARD_REDIS_URL is not set"},
+		"redis settings without the redis store": {"limits: {redis: {timeout: 1s}}", nil,
+			"limits.redis is set but limits.store is not redis"},
+		"failure mode": {"limits: {store: redis, redis: {failure_mode: maybe}}", withURL("redis://h"),
+			`failure_mode must be open or closed, not "maybe"`},
+		"negative timeout": {"limits: {store: redis, redis: {timeout: -1s}}", withURL("redis://h"),
+			"timeout cannot be negative"},
+		"scheme": {"limits: {store: redis}", withURL("https://u:" + password + "@h"),
+			"scheme must be redis, rediss or unix"},
+		"unparsable url": {"limits: {store: redis}", withURL("redis://u:" + password + "@h:port"),
+			"SWITCHYARD_REDIS_URL: not a valid URL"},
+		"bad database": {"limits: {store: redis}", withURL("redis://u:" + password + "@h:6379/x"),
+			"not a valid Redis URL"},
+		// An unencoded "/" in a password splits it into host and path.
+		"unencoded password": {"limits: {store: redis}", withURL("redis://u:12/" + password + "@h"),
+			"not a valid"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Parse([]byte(minimal+tc.limits), env(tc.env))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), password) {
+				t.Errorf("the error leaks the password: %v", err)
+			}
+		})
+	}
+}
