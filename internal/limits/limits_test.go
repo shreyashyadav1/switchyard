@@ -358,3 +358,35 @@ func TestRedactURL(t *testing.T) {
 		}
 	}
 }
+
+// Lowering a key's limit in a rolling deploy must take effect at once, even
+// when the replica with the new limit lags the one that last refilled the
+// bucket: its tokens are capped at the new capacity, and the bucket must not
+// be deleted (which would hand out a full new bucket).
+func TestRedisLoweredLimitWithLaggingClock(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	t0 := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	old := newRedisStore(t, "redis://"+mr.Addr(), "", func() time.Time { return t0 })
+	lagging := newRedisStore(t, "redis://"+mr.Addr(), "", func() time.Time { return t0.Add(-50 * time.Millisecond) })
+
+	if ok, _, err := old.Allow(ctx, "k", 100); !ok || err != nil {
+		t.Fatalf("allow at 100 rpm: %v %v", ok, err)
+	}
+	allowed := 0
+	for range 20 {
+		ok, _, err := lagging.Allow(ctx, "k", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			allowed++
+		}
+		if !mr.Exists("ratelimit:k") {
+			t.Fatal("the bucket was deleted")
+		}
+	}
+	if allowed != 10 {
+		t.Errorf("allowed %d requests at the new 10 rpm, want 10", allowed)
+	}
+}

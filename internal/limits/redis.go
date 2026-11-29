@@ -18,8 +18,9 @@ import (
 // for every replica. The bucket is a hash: t is the token count and ts the
 // time of the last refill in microseconds, from the caller's clock (ARGV[2]).
 // ts never moves backwards, so a replica whose clock lags a little can delay
-// a refill but never add tokens. A missing key is a full bucket, so the key
-// may expire once the bucket would have refilled.
+// a refill but never add tokens. Tokens are capped at the caller's capacity
+// on every call, so a lowered limit applies at once. A missing key is a full
+// bucket, so the key may expire once the bucket would have refilled.
 //
 // KEYS[1] bucket; ARGV[1] capacity (requests per minute); ARGV[2] now in µs.
 // Returns {1, 0} when a token was taken, or {0, µs until the next token}.
@@ -34,9 +35,11 @@ if tokens == nil or last == nil then
   last = now
 end
 if now > last then
-  tokens = math.min(capacity, tokens + (now - last) * capacity / 60000000)
+  tokens = tokens + (now - last) * capacity / 60000000
   last = now
 end
+-- Also caps a bucket left over from a higher limit.
+tokens = math.min(capacity, tokens)
 local allowed = 0
 local wait = 0
 if tokens >= 1 then
@@ -46,7 +49,7 @@ else
   wait = math.ceil((1 - tokens) * 60000000 / capacity)
 end
 redis.call('HSET', KEYS[1], 't', tokens, 'ts', last)
-redis.call('PEXPIRE', KEYS[1], math.ceil((capacity - tokens) * 60000 / capacity) + 1000)
+redis.call('PEXPIRE', KEYS[1], math.max(0, math.ceil((capacity - tokens) * 60000 / capacity)) + 1000)
 return {allowed, wait}
 `)
 
@@ -208,10 +211,19 @@ func (s *Redis) spendKey(day, key string) string { return s.prefix + "spend:" + 
 // wrap names the failed operation. go-redis errors carry addresses, not
 // credentials, but the password is masked anyway in case one ever does.
 func (s *Redis) wrap(op string, err error) error {
-	msg := err.Error()
-	if s.password != "" && strings.Contains(msg, s.password) {
-		msg = strings.ReplaceAll(msg, s.password, "xxxxx")
-		return fmt.Errorf("redis %s: %s", op, msg)
+	wrapped := fmt.Errorf("redis %s: %w", op, err)
+	if msg := wrapped.Error(); s.password != "" && strings.Contains(msg, s.password) {
+		return &maskedError{msg: strings.ReplaceAll(msg, s.password, "xxxxx"), err: wrapped}
 	}
-	return fmt.Errorf("redis %s: %w", op, err)
+	return wrapped
 }
+
+// maskedError has a message with the password masked; errors.Is and
+// errors.As still see the original error.
+type maskedError struct {
+	msg string
+	err error
+}
+
+func (e *maskedError) Error() string { return e.msg }
+func (e *maskedError) Unwrap() error { return e.err }
