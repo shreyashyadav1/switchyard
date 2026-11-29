@@ -221,10 +221,15 @@ kubectl apply -n switchyard -k deploy/kubernetes
 
 ## Performance
 
-On an Apple M3, the gateway adds about 44 µs per non-streaming request over a direct call to a
-local fake upstream (median of 10 runs: 78.9 µs vs 34.7 µs). It was measured on 2026-11-04 at
-2c325bc, before the circuit breakers were added. Method, raw output and what isn't covered:
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+On an Apple M3 (a MacBook Air), the gateway adds about 45 µs per non-streaming request over a
+direct call to a local fake upstream (median of 10 runs: 79.9 µs vs 35.1 µs). It was measured on
+2026-11-29 at 1f5da11, with the circuit breakers; on 2026-11-04, before them, it was about 44 µs.
+
+Streaming and the response cache were measured the same day with macOS Low Power Mode on, which
+makes this machine about 1.5× slower (the same non-streaming overhead came out at 70 µs). In that
+state the first event of a stream reached the client about 69 µs later through the gateway than
+direct, and a cache hit took 62 µs, against 127 µs for a miss and 51 µs straight to the upstream.
+Method, raw output and what isn't covered: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Limits
 
@@ -247,7 +252,7 @@ local fake upstream (median of 10 runs: 78.9 µs vs 34.7 µs). It was measured o
 ```sh
 make test       # go test -race ./...
 make lint       # gofmt + go vet
-make bench      # gateway vs direct latency and throughput, local fake upstream
+make bench      # gateway vs direct: latency, throughput, streaming, cache (local fake upstream)
 make tf-check   # terraform fmt + validate
 make k8s-check  # render the Kustomize base + kubeconform
 ```

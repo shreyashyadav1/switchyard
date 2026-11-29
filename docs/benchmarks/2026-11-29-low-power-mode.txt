@@ -1,0 +1,76 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/shreyashyadav1/switchyard/internal/proxy
+cpu: Apple M3
+BenchmarkOverhead/latency/direct-8         	   22348	     53183 ns/op	    9712 B/op	     115 allocs/op
+BenchmarkOverhead/latency/direct-8         	   22728	     52540 ns/op	    9527 B/op	     115 allocs/op
+BenchmarkOverhead/latency/direct-8         	   22885	     52606 ns/op	    9525 B/op	     115 allocs/op
+BenchmarkOverhead/latency/direct-8         	   22546	     52766 ns/op	    9469 B/op	     115 allocs/op
+BenchmarkOverhead/latency/direct-8         	   22971	     52456 ns/op	    9501 B/op	     115 allocs/op
+BenchmarkOverhead/latency/direct-8         	   23037	     52683 ns/op	    9542 B/op	     115 allocs/op
+BenchmarkOverhead/latency/direct-8         	   22977	     52804 ns/op	    9594 B/op	     115 allocs/op
+BenchmarkOverhead/latency/direct-8         	   22843	     52808 ns/op	    9333 B/op	     115 allocs/op
+BenchmarkOverhead/latency/direct-8         	   22701	     52554 ns/op	    9650 B/op	     115 allocs/op
+BenchmarkOverhead/latency/direct-8         	   22861	     51761 ns/op	    9321 B/op	     115 allocs/op
+BenchmarkOverhead/latency/gateway-8        	    8756	    122555 ns/op	   25093 B/op	     306 allocs/op
+BenchmarkOverhead/latency/gateway-8        	    9328	    122088 ns/op	   24013 B/op	     306 allocs/op
+BenchmarkOverhead/latency/gateway-8        	    9410	    122199 ns/op	   24014 B/op	     306 allocs/op
+BenchmarkOverhead/latency/gateway-8        	    9171	    122300 ns/op	   24013 B/op	     306 allocs/op
+BenchmarkOverhead/latency/gateway-8        	    9110	    122173 ns/op	   24013 B/op	     306 allocs/op
+BenchmarkOverhead/latency/gateway-8        	    9118	    123045 ns/op	   24014 B/op	     306 allocs/op
+BenchmarkOverhead/latency/gateway-8        	    9188	    122441 ns/op	   24645 B/op	     306 allocs/op
+BenchmarkOverhead/latency/gateway-8        	    9010	    122213 ns/op	   24696 B/op	     306 allocs/op
+BenchmarkOverhead/latency/gateway-8        	    9096	    122372 ns/op	   24038 B/op	     306 allocs/op
+BenchmarkOverhead/latency/gateway-8        	    8994	    122578 ns/op	   24015 B/op	     306 allocs/op
+BenchmarkStreaming/direct-8                	   10000	    107979 ns/op	     54457 first-event-ns/op	    9924 B/op	     122 allocs/op
+BenchmarkStreaming/direct-8                	   10000	    115356 ns/op	     58339 first-event-ns/op	    9905 B/op	     122 allocs/op
+BenchmarkStreaming/direct-8                	   10000	    108131 ns/op	     54566 first-event-ns/op	    9854 B/op	     122 allocs/op
+BenchmarkStreaming/direct-8                	   10000	    107957 ns/op	     54272 first-event-ns/op	    9906 B/op	     122 allocs/op
+BenchmarkStreaming/direct-8                	   10000	    108471 ns/op	     55156 first-event-ns/op	    9816 B/op	     122 allocs/op
+BenchmarkStreaming/direct-8                	   10000	    108756 ns/op	     54674 first-event-ns/op	    9870 B/op	     122 allocs/op
+BenchmarkStreaming/direct-8                	   10000	    108165 ns/op	     54320 first-event-ns/op	    9950 B/op	     122 allocs/op
+BenchmarkStreaming/direct-8                	   10000	    107798 ns/op	     54091 first-event-ns/op	    9837 B/op	     122 allocs/op
+BenchmarkStreaming/direct-8                	   10000	    107790 ns/op	     54052 first-event-ns/op	    9834 B/op	     122 allocs/op
+BenchmarkStreaming/direct-8                	   10000	    107778 ns/op	     54159 first-event-ns/op	   10002 B/op	     122 allocs/op
+BenchmarkStreaming/gateway-8               	    4191	    280266 ns/op	    123192 first-event-ns/op	   65991 B/op	     378 allocs/op
+BenchmarkStreaming/gateway-8               	    4257	    280767 ns/op	    123607 first-event-ns/op	   66416 B/op	     378 allocs/op
+BenchmarkStreaming/gateway-8               	    4344	    280973 ns/op	    123592 first-event-ns/op	   66326 B/op	     378 allocs/op
+BenchmarkStreaming/gateway-8               	    4348	    281320 ns/op	    124589 first-event-ns/op	   65787 B/op	     378 allocs/op
+BenchmarkStreaming/gateway-8               	    4245	    280638 ns/op	    123241 first-event-ns/op	   66155 B/op	     378 allocs/op
+BenchmarkStreaming/gateway-8               	    4278	    280444 ns/op	    122237 first-event-ns/op	   65944 B/op	     378 allocs/op
+BenchmarkStreaming/gateway-8               	    4288	    280206 ns/op	    122401 first-event-ns/op	   66100 B/op	     378 allocs/op
+BenchmarkStreaming/gateway-8               	    4305	    279771 ns/op	    121773 first-event-ns/op	   65919 B/op	     378 allocs/op
+BenchmarkStreaming/gateway-8               	    4238	    280026 ns/op	    122254 first-event-ns/op	   66010 B/op	     378 allocs/op
+BenchmarkStreaming/gateway-8               	    4284	    288321 ns/op	    127446 first-event-ns/op	   65983 B/op	     378 allocs/op
+BenchmarkCache/direct-8                    	   23290	     51314 ns/op	    9781 B/op	     115 allocs/op
+BenchmarkCache/direct-8                    	   23397	     51238 ns/op	    9794 B/op	     115 allocs/op
+BenchmarkCache/direct-8                    	   23544	     51010 ns/op	    9754 B/op	     115 allocs/op
+BenchmarkCache/direct-8                    	   23670	     50896 ns/op	    9796 B/op	     115 allocs/op
+BenchmarkCache/direct-8                    	   23373	     51171 ns/op	    9874 B/op	     115 allocs/op
+BenchmarkCache/direct-8                    	   23476	     51013 ns/op	    9798 B/op	     115 allocs/op
+BenchmarkCache/direct-8                    	   23518	     51100 ns/op	    9806 B/op	     115 allocs/op
+BenchmarkCache/direct-8                    	   23462	     51160 ns/op	    9843 B/op	     115 allocs/op
+BenchmarkCache/direct-8                    	   23546	     51160 ns/op	    9793 B/op	     115 allocs/op
+BenchmarkCache/direct-8                    	   23594	     50924 ns/op	    9819 B/op	     115 allocs/op
+BenchmarkCache/miss-8                      	    9229	    127980 ns/op	   28032 B/op	     329 allocs/op
+BenchmarkCache/miss-8                      	    9265	    126903 ns/op	   28029 B/op	     329 allocs/op
+BenchmarkCache/miss-8                      	    9579	    127161 ns/op	   28010 B/op	     329 allocs/op
+BenchmarkCache/miss-8                      	    9445	    127518 ns/op	   27889 B/op	     329 allocs/op
+BenchmarkCache/miss-8                      	    9264	    127985 ns/op	   28106 B/op	     329 allocs/op
+BenchmarkCache/miss-8                      	    9385	    127094 ns/op	   27890 B/op	     329 allocs/op
+BenchmarkCache/miss-8                      	    9409	    127142 ns/op	   27800 B/op	     329 allocs/op
+BenchmarkCache/miss-8                      	    9410	    127195 ns/op	   28073 B/op	     329 allocs/op
+BenchmarkCache/miss-8                      	    9270	    129168 ns/op	   27700 B/op	     329 allocs/op
+BenchmarkCache/miss-8                      	    9063	    127633 ns/op	   27834 B/op	     329 allocs/op
+BenchmarkCache/hit-8                       	   19369	     61934 ns/op	   14146 B/op	     159 allocs/op
+BenchmarkCache/hit-8                       	   19392	     62086 ns/op	   14174 B/op	     159 allocs/op
+BenchmarkCache/hit-8                       	   19292	     61931 ns/op	   14149 B/op	     159 allocs/op
+BenchmarkCache/hit-8                       	   19362	     61802 ns/op	   14127 B/op	     159 allocs/op
+BenchmarkCache/hit-8                       	   19344	     61882 ns/op	   14118 B/op	     159 allocs/op
+BenchmarkCache/hit-8                       	   19341	     61847 ns/op	   14161 B/op	     159 allocs/op
+BenchmarkCache/hit-8                       	   19465	     61700 ns/op	   14169 B/op	     159 allocs/op
+BenchmarkCache/hit-8                       	   19363	     61802 ns/op	   14076 B/op	     159 allocs/op
+BenchmarkCache/hit-8                       	   19377	     61761 ns/op	   14114 B/op	     159 allocs/op
+BenchmarkCache/hit-8                       	   19585	     61270 ns/op	   14183 B/op	     159 allocs/op
+PASS
+ok  	github.com/shreyashyadav1/switchyard/internal/proxy	83.161s
