@@ -130,6 +130,7 @@ Each target is tried up to `retry.max_attempts` times before the gateway moves t
 | Upstream result | What the gateway does |
 | --- | --- |
 | 2xx | Return it to the client |
+| 2xx over 64 MiB, not streamed | `502 upstream_response_too_large`, without retrying or falling back; none of it is relayed |
 | 400, 413, 422 | Return it to the client. The request itself is wrong, so another provider won't help |
 | 408, 429, 5xx, network error | Retry this target with backoff (or its `Retry-After`), then fall back |
 | 408, 429 or 5xx with `Retry-After` above `retry.max_delay` | Fall back right away |
@@ -157,8 +158,9 @@ Once a streamed response has started, it is never retried: the client already ha
 Gateway errors use the OpenAI error shape (`{"error": {"message", "type", "code"}}`) so SDKs
 raise their usual exceptions: `401 invalid_api_key`, `404 model_not_found`,
 `429 rate_limit_exceeded` (with `Retry-After`), `429 insufficient_quota` when the daily budget is
-spent, `413 request_too_large`, and `503 limits_unavailable` (with `Retry-After: 1`) when Redis
-can't be reached and `limits.redis.failure_mode` is `closed`.
+spent, `413 request_too_large`, `502 upstream_response_too_large` when a non-streaming response is
+over 64 MiB, and `503 limits_unavailable` (with `Retry-After: 1`) when Redis can't be reached and
+`limits.redis.failure_mode` is `closed`.
 
 ## Running several replicas
 
@@ -268,6 +270,7 @@ series include key names and spend):
 | --- | --- |
 | `switchyard_requests_total` | `model`, `status`, `cache` |
 | `switchyard_upstream_attempts_total` | `target`, `outcome` (`ok`, `client_error`, `retryable`, `fallback`, `network_error`) |
+| `switchyard_upstream_response_too_large_total` | `target`. Non-streaming responses over 64 MiB, answered `502 upstream_response_too_large` |
 | `switchyard_tokens_total` | `target`, `direction` |
 | `switchyard_cost_usd_total` | `key`, `target` |
 | `switchyard_request_duration_seconds` | `model`, `stream` |
@@ -377,6 +380,11 @@ Method, raw output and what isn't covered: [docs/BENCHMARKS.md](docs/BENCHMARKS.
   with the memory store, those in flight on that process; with Redis, those in flight on every
   replica, and only while Redis answers (when it doesn't, see
   [When Redis is unavailable](#running-several-replicas)).
+- A non-streaming response is held in memory, to read its usage and to cache it, so it can be at
+  most 64 MiB. A larger one, such as the embeddings of a very large batch, is answered
+  `502 upstream_response_too_large` instead of being cut short. Its usage is never read, so its
+  cost isn't added to the key's spend, although the provider charges for it. Error bodies relayed
+  to the client (400, 413, 422) are cut at 1 MiB; streamed responses have no size limit.
 - Limits are checked before the cache, with either store, so a cache hit takes a rate-limit token
   and is refused once the key's budget is spent, although it costs nothing.
 - Streaming requests always receive the final usage chunk (`"choices": []`), even if the client

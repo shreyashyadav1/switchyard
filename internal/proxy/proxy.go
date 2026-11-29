@@ -42,6 +42,8 @@ const (
 	chatPath       = "/chat/completions"
 	embeddingsPath = "/embeddings"
 
+	// maxResponseBytes bounds a non-streaming response, which the gateway
+	// holds in memory to read its usage and to cache it.
 	maxResponseBytes = 64 << 20
 	maxErrorBytes    = 1 << 20
 
@@ -77,6 +79,9 @@ type Gateway struct {
 	tracer   trace.Tracer
 	log      *slog.Logger
 
+	// maxResponse is maxResponseBytes, lowered by tests.
+	maxResponse int64
+
 	now   func() time.Time
 	sleep func(context.Context, time.Duration) error
 }
@@ -89,18 +94,22 @@ func New(cfg *config.Config, metrics *telemetry.Metrics, log *slog.Logger) (*Gat
 	transport.MaxIdleConnsPerHost = 32
 
 	g := &Gateway{
-		cfg:     cfg,
-		models:  make(map[string]config.Model, len(cfg.Models)),
-		client:  &http.Client{Transport: transport},
-		auth:    auth.New(cfg.Keys, cfg.AllowAnonymous),
-		metrics: metrics,
-		tracer:  otel.Tracer("github.com/shreyashyadav1/switchyard"),
-		log:     log,
-		now:     time.Now,
-		sleep:   sleepCtx,
+		cfg:         cfg,
+		models:      make(map[string]config.Model, len(cfg.Models)),
+		client:      &http.Client{Transport: transport},
+		auth:        auth.New(cfg.Keys, cfg.AllowAnonymous),
+		metrics:     metrics,
+		tracer:      otel.Tracer("github.com/shreyashyadav1/switchyard"),
+		log:         log,
+		maxResponse: maxResponseBytes,
+		now:         time.Now,
+		sleep:       sleepCtx,
 	}
 	for _, m := range cfg.Models {
 		g.models[m.Name] = m
+		for _, t := range m.Targets {
+			metrics.ResponseTooLarge.WithLabelValues(t.Label())
+		}
 	}
 	if err := g.openLimits(); err != nil {
 		return nil, err
@@ -484,10 +493,20 @@ func (g *Gateway) relayError(w http.ResponseWriter, resp *http.Response, t confi
 }
 
 func (g *Gateway) relayBuffered(w http.ResponseWriter, resp *http.Response, t config.Target, id auth.Identity, ex *exchange, cacheKey string) {
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	// A response over the limit is refused, never cut short: a truncated body
+	// sent as a 200 would pass for a whole answer, and be cached as one.
+	if resp.ContentLength > g.maxResponse {
+		g.responseTooLarge(w, t, ex)
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, g.maxResponse+1))
 	if err != nil {
 		ex.err = err
 		writeError(w, http.StatusBadGateway, "upstream_error", "upstream_read_failed", "Could not read the upstream response.")
+		return
+	}
+	if int64(len(data)) > g.maxResponse {
+		g.responseTooLarge(w, t, ex)
 		return
 	}
 	u, _ := usage.Parse(data)
@@ -509,6 +528,17 @@ func (g *Gateway) relayBuffered(w http.ResponseWriter, resp *http.Response, t co
 	if cacheKey != "" && resp.StatusCode == http.StatusOK {
 		g.cache.Put(cacheKey, cache.Entry{Body: data, ContentType: contentType, Target: t.Label()})
 	}
+}
+
+// responseTooLarge answers 502 for a non-streaming response over
+// g.maxResponse. The gateway doesn't read its usage, so its cost is unknown
+// and isn't recorded.
+func (g *Gateway) responseTooLarge(w http.ResponseWriter, t config.Target, ex *exchange) {
+	ex.err = fmt.Errorf("%s: response body is larger than %d bytes", t.Label(), g.maxResponse)
+	g.metrics.ResponseTooLarge.WithLabelValues(t.Label()).Inc()
+	w.Header().Set(headerTarget, t.Label())
+	writeError(w, http.StatusBadGateway, "upstream_error", "upstream_response_too_large",
+		fmt.Sprintf("The upstream response is larger than %d bytes, the limit for a non-streaming response, so it was not relayed.", g.maxResponse))
 }
 
 func (g *Gateway) relayStream(w http.ResponseWriter, resp *http.Response, t config.Target, id auth.Identity, ex *exchange) {

@@ -27,6 +27,9 @@ type Metrics struct {
 	Tokens   *prometheus.CounterVec
 	CostUSD  *prometheus.CounterVec
 	Duration *prometheus.HistogramVec
+	// ResponseTooLarge counts non-streaming responses, by target, that were
+	// refused because they were larger than the gateway buffers.
+	ResponseTooLarge *prometheus.CounterVec
 	// BreakerState is each target's circuit breaker: 0 closed, 1 open, 2 half-open.
 	BreakerState *prometheus.GaugeVec
 	// BreakerSkips counts requests that skipped a target because its breaker was open.
@@ -71,6 +74,10 @@ func NewMetrics() *Metrics {
 			Help:    "Client request duration, including retries, fallbacks and streaming.",
 			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120},
 		}, []string{"model", "stream"}),
+		ResponseTooLarge: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchyard_upstream_response_too_large_total",
+			Help: "Non-streaming upstream responses refused with 502 because they were over 64 MiB, by target.",
+		}, []string{"target"}),
 		BreakerState: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "switchyard_breaker_state",
 			Help: "Circuit breaker state by target: 0 closed, 1 open, 2 half-open.",
@@ -94,7 +101,7 @@ func NewMetrics() *Metrics {
 		}, []string{"operation"}),
 	}
 	reg.MustRegister(m.Requests, m.Attempts, m.Tokens, m.CostUSD, m.Duration, m.BreakerState, m.BreakerSkips,
-		m.LimitsErrors, m.LimitsUnrecordedUSD, m.LimitsDuration)
+		m.LimitsErrors, m.LimitsUnrecordedUSD, m.LimitsDuration, m.ResponseTooLarge)
 	return m
 }
 

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -574,6 +575,105 @@ func TestCacheableRules(t *testing.T) {
 		if got := cacheable(chatPath, req, tc.stream); got != tc.want {
 			t.Errorf("%s stream=%v: got %v", tc.body, tc.stream, got)
 		}
+	}
+}
+
+// sizedCompletion returns a chat completion with usage that is exactly n
+// bytes long.
+func sizedCompletion(n int) string {
+	head := `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"`
+	tail := `"}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}`
+	return head + strings.Repeat("a", n-len(head)-len(tail)) + tail
+}
+
+func TestResponseSizeLimit(t *testing.T) {
+	const limit = 4096
+	const deterministic = `{"model":"chat","temperature":0,"messages":[{"role":"user","content":"hi"}]}`
+	cases := []struct {
+		name    string
+		size    int
+		chunked bool // no Content-Length: the gateway finds the size by reading
+	}{
+		{"at the limit", limit, false},
+		{"at the limit, chunked", limit, true},
+		{"over the limit", limit + 1, false},
+		{"over the limit, chunked", limit + 1, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := sizedCompletion(tc.size)
+			primary := newUpstream(t, func(w http.ResponseWriter, _ int, _ map[string]any) {
+				w.Header().Set("Content-Type", "application/json")
+				if tc.chunked {
+					w.(http.Flusher).Flush()
+				} else {
+					w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				}
+				io.WriteString(w, body)
+			})
+			secondary := newUpstream(t, func(w http.ResponseWriter, _ int, _ map[string]any) { completion(w, 1, 1) })
+			token, key := budgeted(t)
+			logs := &syncBuffer{}
+			h := newHarnessEnv(t, primary, secondary, key+"\ncache: {enabled: true}", nil, logs)
+			h.token = token
+			if h.gw.maxResponse != 64<<20 {
+				t.Fatalf("default limit = %d, want 64 MiB", h.gw.maxResponse)
+			}
+			h.gw.maxResponse = limit
+			tooLarge := h.gw.metrics.ResponseTooLarge.WithLabelValues("primary/big-model")
+
+			if tc.size <= limit {
+				resp := h.post(t, "/v1/chat/completions", deterministic)
+				if got := readAll(t, resp); resp.StatusCode != 200 || got != body {
+					t.Fatalf("status %d, %d bytes; want 200 and the whole %d-byte body", resp.StatusCode, len(got), len(body))
+				}
+				if got := resp.Header.Get(headerCost); got != "0.00014" {
+					t.Errorf("cost header = %q, want 0.00014", got)
+				}
+				hit := h.post(t, "/v1/chat/completions", deterministic)
+				if hit.Header.Get(headerCache) != "hit" || readAll(t, hit) != body {
+					t.Error("the response should be cached whole")
+				}
+				if got := testutil.ToFloat64(tooLarge); got != 0 {
+					t.Errorf("too-large metric = %v, want 0", got)
+				}
+				return
+			}
+
+			// Twice: a refused response must not be cached.
+			for range 2 {
+				resp := h.post(t, "/v1/chat/completions", deterministic)
+				if resp.StatusCode != http.StatusBadGateway || errorCode(t, resp) != "upstream_response_too_large" {
+					t.Fatalf("status %d, want 502 upstream_response_too_large", resp.StatusCode)
+				}
+				if got := resp.Header.Get(headerTarget); got != "primary/big-model" {
+					t.Errorf("target header = %q", got)
+				}
+				if resp.Header.Get(headerCache) != "" || resp.Header.Get(headerCost) != "" {
+					t.Error("a refused response must not carry cache or cost headers")
+				}
+			}
+			if primary.calls.Load() != 2 || secondary.calls.Load() != 0 {
+				t.Errorf("calls: primary %d, secondary %d; want 2 and 0 (no retry, no fallback, no cache)",
+					primary.calls.Load(), secondary.calls.Load())
+			}
+			if got := testutil.ToFloat64(tooLarge); got != 2 {
+				t.Errorf("too-large metric = %v, want 2", got)
+			}
+			if got := spent(t, h.gw, "budgeted"); got != 0 {
+				t.Errorf("spend = %v; the cost of a refused response is unknown", got)
+			}
+			lines := logs.lines(t, "request")
+			if len(lines) != 2 {
+				t.Fatalf("got %d request log lines, want 2", len(lines))
+			}
+			for _, line := range lines {
+				if line["status"] != float64(502) || line["level"] != "WARN" ||
+					!strings.Contains(fmt.Sprint(line["error"]), "larger than 4096 bytes") {
+					t.Errorf("log line = %v, want a 502 warning with the error", line)
+				}
+			}
+		})
 	}
 }
 

@@ -40,6 +40,13 @@ All notable changes to this project are documented here. The format follows
   The memory store stays the default; spend is now recorded only for keys with a budget, which
   were the only ones it was read for. Breakers and the cache stay per process.
 
+### Fixed
+
+- A non-streaming upstream response over 64 MiB is answered `502 upstream_response_too_large`
+  and counted in the new metric `switchyard_upstream_response_too_large_total`. Until now the
+  gateway relayed only the first 64 MiB, with the upstream's success status, and cached the
+  truncated body when the request was cacheable.
+
 ### Security
 
 - Upstreams get the caller's W3C trace context (`traceparent`, `tracestate`) only when their
