@@ -31,6 +31,12 @@ type Metrics struct {
 	BreakerState *prometheus.GaugeVec
 	// BreakerSkips counts requests that skipped a target because its breaker was open.
 	BreakerSkips *prometheus.CounterVec
+	// LimitsErrors counts failed limits store calls by operation (rate_limit,
+	// budget_check, budget_record) and result: allowed (failure_mode open),
+	// rejected (closed) or lost (spend that could not be recorded).
+	LimitsErrors *prometheus.CounterVec
+	// LimitsDuration is how long limits store calls take, by operation.
+	LimitsDuration *prometheus.HistogramVec
 }
 
 // NewMetrics registers the gateway's series on a fresh registry.
@@ -68,8 +74,18 @@ func NewMetrics() *Metrics {
 			Name: "switchyard_breaker_skips_total",
 			Help: "Requests that skipped a target because its circuit breaker was open.",
 		}, []string{"target"}),
+		LimitsErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchyard_limits_store_errors_total",
+			Help: "Failed rate-limit and budget store calls by operation and what the gateway did instead.",
+		}, []string{"operation", "result"}),
+		LimitsDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "switchyard_limits_store_duration_seconds",
+			Help:    "Rate-limit and budget store call duration by operation.",
+			Buckets: []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1},
+		}, []string{"operation"}),
 	}
-	reg.MustRegister(m.Requests, m.Attempts, m.Tokens, m.CostUSD, m.Duration, m.BreakerState, m.BreakerSkips)
+	reg.MustRegister(m.Requests, m.Attempts, m.Tokens, m.CostUSD, m.Duration, m.BreakerState, m.BreakerSkips,
+		m.LimitsErrors, m.LimitsDuration)
 	return m
 }
 

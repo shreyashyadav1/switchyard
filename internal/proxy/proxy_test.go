@@ -79,6 +79,12 @@ type harness struct {
 // newHarness starts a gateway whose "chat" model falls back from primary to
 // secondary. extra is appended to the YAML.
 func newHarness(t testing.TB, primary, secondary *upstream, extra string) *harness {
+	return newHarnessEnv(t, primary, secondary, extra, nil, io.Discard)
+}
+
+// newHarnessEnv is newHarness with more environment variables for the config
+// and a writer for the gateway's JSON logs.
+func newHarnessEnv(t testing.TB, primary, secondary *upstream, extra string, env map[string]string, logs io.Writer) *harness {
 	t.Helper()
 	token, digest, err := auth.NewToken()
 	if err != nil {
@@ -101,13 +107,21 @@ keys:
   - {name: test, sha256: %s}
 %s`, primary.URL+"/v1", secondary.URL+"/v1/", digest, extra)
 	cfg, err := config.Parse([]byte(yaml), func(k string) (string, bool) {
-		return "sk-primary", k == "PRIMARY_KEY"
+		if k == "PRIMARY_KEY" {
+			return "sk-primary", true
+		}
+		v, ok := env[k]
+		return v, ok
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := &harness{token: token}
-	h.gw = New(cfg, telemetry.NewMetrics(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h.gw, err = New(cfg, telemetry.NewMetrics(), slog.New(slog.NewJSONHandler(logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { h.gw.Close() })
 	h.gw.sleep = func(_ context.Context, d time.Duration) error {
 		h.sleeps = append(h.sleeps, d)
 		return nil
@@ -130,6 +144,16 @@ func (h *harness) post(t *testing.T, path, body string, header ...string) *http.
 	}
 	t.Cleanup(func() { resp.Body.Close() })
 	return resp
+}
+
+// spent reads key's spend for today from the gateway's limits store.
+func spent(t testing.TB, gw *Gateway, key string) float64 {
+	t.Helper()
+	usd, err := gw.limits.Spent(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return usd
 }
 
 func readAll(t *testing.T, resp *http.Response) string {
@@ -180,7 +204,7 @@ func TestForwardsToFirstTarget(t *testing.T) {
 	if _, ok := body["stream_options"]; ok {
 		t.Error("non-streaming requests must not get stream_options")
 	}
-	if got := h.gw.ledger.Spent("test"); got != 0.002 {
+	if got := spent(t, h.gw, "test"); got != 0.002 {
 		t.Errorf("ledger = %v", got)
 	}
 	if secondary.calls.Load() != 0 {
@@ -466,8 +490,8 @@ func TestStreamingPassesChunksAndCountsUsage(t *testing.T) {
 		t.Errorf("stream_options = %v: include_usage must be added and client options kept", opts)
 	}
 	// 2000 × $1/M + 1000 × $2/M
-	if spent := h.gw.ledger.Spent("test"); spent != 0.004 {
-		t.Errorf("ledger = %v, want 0.004", spent)
+	if got := spent(t, h.gw, "test"); got != 0.004 {
+		t.Errorf("ledger = %v, want 0.004", got)
 	}
 }
 

@@ -68,7 +68,8 @@ func check(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s: %d providers, %d models, %d keys\n", *path, len(cfg.Providers), len(cfg.Models), len(cfg.Keys))
+	fmt.Printf("%s: %d providers, %d models, %d keys, %s limits store\n",
+		*path, len(cfg.Providers), len(cfg.Models), len(cfg.Keys), cfg.Limits.Store)
 	return nil
 }
 
@@ -116,7 +117,21 @@ func serve(args []string) error {
 	if err != nil {
 		return fmt.Errorf("tracing: %w", err)
 	}
-	gw := proxy.New(cfg, telemetry.NewMetrics(), log)
+	gw, err := proxy.New(cfg, telemetry.NewMetrics(), log)
+	if err != nil {
+		return err
+	}
+	defer gw.Close()
+	if cfg.Limits.Store == config.StoreRedis {
+		// Not fatal: requests fail open or closed, as configured, until
+		// Redis answers.
+		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := gw.PingLimits(pingCtx); err != nil {
+			log.Warn("limits store unreachable at startup", "error", err.Error(),
+				"failure_mode", cfg.Limits.Redis.FailureMode)
+		}
+		cancel()
+	}
 
 	servers := []*http.Server{newServer(listen, gw.Handler())}
 	if *metricsAddr != "" {

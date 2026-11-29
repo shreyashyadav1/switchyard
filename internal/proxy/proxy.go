@@ -33,8 +33,7 @@ import (
 	"github.com/shreyashyadav1/switchyard/internal/breaker"
 	"github.com/shreyashyadav1/switchyard/internal/cache"
 	"github.com/shreyashyadav1/switchyard/internal/config"
-	"github.com/shreyashyadav1/switchyard/internal/ledger"
-	"github.com/shreyashyadav1/switchyard/internal/ratelimit"
+	"github.com/shreyashyadav1/switchyard/internal/limits"
 	"github.com/shreyashyadav1/switchyard/internal/telemetry"
 	"github.com/shreyashyadav1/switchyard/internal/usage"
 )
@@ -53,14 +52,19 @@ const (
 
 // Gateway serves the OpenAI-compatible API.
 type Gateway struct {
-	cfg     *config.Config
-	models  map[string]config.Model
-	client  *http.Client
-	auth    *auth.Authenticator
-	limiter *ratelimit.Limiter
-	ledger  *ledger.Ledger
-	cache   *cache.Cache
-	// breakers is nil when circuit breaking is disabled.
+	cfg    *config.Config
+	models map[string]config.Model
+	client *http.Client
+	auth   *auth.Authenticator
+	// limits holds rate-limit buckets and daily spend: in memory, or in
+	// Redis when replicas share them.
+	limits limits.Store
+	// failOpen lets a request through when the limits store can't answer.
+	failOpen    bool
+	limitsState storeHealth
+	cache       *cache.Cache
+	// breakers is nil when circuit breaking is disabled. They stay per
+	// process even with a shared limits store; see README.
 	breakers *breaker.Set
 	metrics  *telemetry.Metrics
 	tracer   trace.Tracer
@@ -70,8 +74,9 @@ type Gateway struct {
 	sleep func(context.Context, time.Duration) error
 }
 
-// New builds a Gateway from a validated config.
-func New(cfg *config.Config, metrics *telemetry.Metrics, log *slog.Logger) *Gateway {
+// New builds a Gateway from a validated config. With limits.store redis it
+// creates the Redis client but doesn't connect; see PingLimits.
+func New(cfg *config.Config, metrics *telemetry.Metrics, log *slog.Logger) (*Gateway, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = cfg.UpstreamTimeout
 	transport.MaxIdleConnsPerHost = 32
@@ -81,8 +86,6 @@ func New(cfg *config.Config, metrics *telemetry.Metrics, log *slog.Logger) *Gate
 		models:  make(map[string]config.Model, len(cfg.Models)),
 		client:  &http.Client{Transport: transport},
 		auth:    auth.New(cfg.Keys, cfg.AllowAnonymous),
-		limiter: ratelimit.New(nil),
-		ledger:  ledger.New(nil),
 		metrics: metrics,
 		tracer:  otel.Tracer("github.com/shreyashyadav1/switchyard"),
 		log:     log,
@@ -91,6 +94,9 @@ func New(cfg *config.Config, metrics *telemetry.Metrics, log *slog.Logger) *Gate
 	}
 	for _, m := range cfg.Models {
 		g.models[m.Name] = m
+	}
+	if err := g.openLimits(); err != nil {
+		return nil, err
 	}
 	if cfg.Cache.Enabled {
 		g.cache = cache.New(cfg.Cache.TTL, cfg.Cache.MaxEntries, nil)
@@ -105,8 +111,11 @@ func New(cfg *config.Config, metrics *telemetry.Metrics, log *slog.Logger) *Gate
 			}
 		}
 	}
-	return g
+	return g, nil
 }
+
+// Close releases the limits store's connections.
+func (g *Gateway) Close() error { return g.limits.Close() }
 
 // Handler returns the client-facing routes.
 func (g *Gateway) Handler() http.Handler {
@@ -190,15 +199,7 @@ func (g *Gateway) forward(endpoint string) http.HandlerFunc {
 			return
 		}
 		ex.key = id.Name
-		if ok, wait := g.limiter.Allow(id.Name, id.RequestsPerMinute); !ok {
-			sw.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
-			writeError(sw, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded",
-				fmt.Sprintf("Rate limit of %d requests per minute exceeded.", id.RequestsPerMinute))
-			return
-		}
-		if id.DailyBudgetUSD > 0 && g.ledger.Spent(id.Name) >= id.DailyBudgetUSD {
-			writeError(sw, http.StatusTooManyRequests, "insufficient_quota", "insufficient_quota",
-				fmt.Sprintf("Daily budget of $%.2f is used up; it resets at 00:00 UTC.", id.DailyBudgetUSD))
+		if !g.admit(ctx, sw, id) {
 			return
 		}
 
@@ -535,7 +536,7 @@ func (g *Gateway) relayStream(w http.ResponseWriter, resp *http.Response, t conf
 func (g *Gateway) record(id auth.Identity, t config.Target, u usage.Usage, ex *exchange) {
 	ex.usage = u
 	ex.cost = usage.Cost(t.Price, u)
-	g.ledger.Add(id.Name, ex.cost)
+	g.recordSpend(id.Name, ex.cost)
 	g.metrics.Tokens.WithLabelValues(t.Label(), "input").Add(float64(u.InputTokens))
 	g.metrics.Tokens.WithLabelValues(t.Label(), "output").Add(float64(u.OutputTokens))
 	g.metrics.CostUSD.WithLabelValues(id.Name, t.Label()).Add(ex.cost)
