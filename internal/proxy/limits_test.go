@@ -153,6 +153,28 @@ func storeErrors(hs []*harness) float64 {
 	return n
 }
 
+// storeCalls is how many limits store calls the gateway timed for op.
+func storeCalls(t *testing.T, h *harness, op string) uint64 {
+	t.Helper()
+	families, err := h.gw.metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() != "switchyard_limits_store_duration_seconds" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "operation" && l.GetValue() == op {
+					return m.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+	}
+	return 0
+}
+
 func redisEnv(mr *miniredis.Miniredis) map[string]string {
 	return map[string]string{"SWITCHYARD_REDIS_URL": "redis://" + mr.Addr()}
 }
@@ -339,9 +361,12 @@ func TestRedisDownFailOpen(t *testing.T) {
 			t.Errorf("errors{%s,%s} = %v, want %v", c.op, c.result, got, c.want)
 		}
 	}
-	calls := h.gw.metrics.LimitsDuration
-	if n := testutil.CollectAndCount(calls); n != 3 {
-		t.Errorf("%d operations timed, want 3 (rate limit, budget check, record for the first request)", n)
+	// Redis was called for every check of the first request, then only for
+	// the rate limit of each of the three others.
+	for op, want := range map[string]uint64{opRateLimit: 4, opBudgetCheck: 1, opBudgetRecord: 1} {
+		if got := storeCalls(t, h, op); got != want {
+			t.Errorf("%s: %d Redis calls, want %d", op, got, want)
+		}
 	}
 	// 3 × 1000 input tokens at $1/M.
 	if got := testutil.ToFloat64(h.gw.metrics.LimitsUnrecordedUSD.WithLabelValues("both", spendNotRecorded)); math.Abs(got-0.003) > 1e-12 {
@@ -579,8 +604,10 @@ func TestStalledRedisDoesNotStallRequests(t *testing.T) {
 	}
 	// Only the first call waited: the budget check and the spend write were
 	// skipped once the rate limit had timed out.
-	if n := testutil.CollectAndCount(h.gw.metrics.LimitsDuration); n != 1 {
-		t.Errorf("%d operations called Redis, want 1", n)
+	for op, want := range map[string]uint64{opRateLimit: 1, opBudgetCheck: 0, opBudgetRecord: 0} {
+		if got := storeCalls(t, h, op); got != want {
+			t.Errorf("%s: %d Redis calls, want %d", op, got, want)
+		}
 	}
 	m := h.gw.metrics.LimitsErrors
 	for op, result := range map[string]string{opRateLimit: "allowed", opBudgetCheck: "allowed", opBudgetRecord: spendNotRecorded} {
