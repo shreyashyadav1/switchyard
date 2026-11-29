@@ -369,10 +369,11 @@ Method, raw output and what isn't covered: [docs/BENCHMARKS.md](docs/BENCHMARKS.
   one enforces limits on its own share of traffic, which is why the Cloud Run module and the
   Kubernetes manifests default to one instance. `limits.store: redis` keeps buckets and the day's
   spend in Redis instead, shared by every replica and kept across restarts and scale-to-zero as
-  long as Redis keeps its data; see [Running several replicas](#running-several-replicas). The Redis store has been tested against
-  miniredis (an in-process Redis for tests); the test against a real server runs only when
-  `SWITCHYARD_TEST_REDIS_URL` is set and hasn't run in CI. Breakers and the cache are always per
-  process.
+  long as Redis keeps its data; see [Running several replicas](#running-several-replicas). The Redis store is tested against
+  miniredis (an in-process Redis for tests), and in CI also against a real Redis 7.4 server, where
+  `TestRealRedis` runs the store's budget, rate-limit, replica and key-expiry tests (it runs only
+  when `SWITCHYARD_TEST_REDIS_URL` is set). The gateway's own tests use miniredis. Breakers and the
+  cache are always per process.
 - Costs are estimates from the prices in the config and the `usage` each provider reports.
   Budgets are checked before each request and charged after it, because a request's cost is only
   known from its response. Nothing is reserved up front, so every request already in flight when
@@ -387,6 +388,21 @@ Method, raw output and what isn't covered: [docs/BENCHMARKS.md](docs/BENCHMARKS.
   to the client (400, 413, 422) are cut at 1 MiB; streamed responses have no size limit.
 - Limits are checked before the cache, with either store, so a cache hit takes a rate-limit token
   and is refused once the key's budget is spent, although it costs nothing.
+- All anonymous callers (`allow_anonymous: true`) share one cache scope, `anonymous`, as does a
+  configured key with that name. An anonymous caller can be served the response cached for
+  another's identical request, and the `X-Switchyard-Cache: hit` header then tells it that the same
+  request was sent, perhaps by someone else, within `cache.ttl`. Give clients their own keys if
+  that matters.
+- Of an upstream's response headers, only `Content-Type` reaches the client; the rest, such as a
+  provider's `x-ratelimit-*` headers and request ids, are dropped, and the client gets the
+  gateway's own headers instead. The client's request headers aren't forwarded either: an upstream
+  gets the JSON body with the provider's key and `headers`, plus the trace context if
+  `propagate_trace` is set.
+- A stream has no idle timeout. `upstream_timeout` covers only the wait for the response headers,
+  so once a stream has started, an upstream that stops sending without closing the connection
+  keeps the stream open until `request_timeout` (5 minutes by default, counted from the start of
+  the request) runs out, unless the client disconnects first. The client then sees the stream end, after the
+  200 it already got, without a final chunk or `data: [DONE]`.
 - Streaming requests always receive the final usage chunk (`"choices": []`), even if the client
   didn't ask for it. The OpenAI Python SDK parses it, but code that reads `choices[0]` from every
   chunk has to skip it.
