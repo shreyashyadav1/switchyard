@@ -20,6 +20,7 @@ import (
 
 	"github.com/shreyashyadav1/switchyard/internal/auth"
 	"github.com/shreyashyadav1/switchyard/internal/config"
+	"github.com/shreyashyadav1/switchyard/internal/limits"
 	"github.com/shreyashyadav1/switchyard/internal/proxy"
 	"github.com/shreyashyadav1/switchyard/internal/telemetry"
 )
@@ -68,7 +69,8 @@ func check(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s: %d providers, %d models, %d keys\n", *path, len(cfg.Providers), len(cfg.Models), len(cfg.Keys))
+	fmt.Printf("%s: %d providers, %d models, %d keys, %s limits store\n",
+		*path, len(cfg.Providers), len(cfg.Models), len(cfg.Keys), cfg.Limits.Store)
 	return nil
 }
 
@@ -116,7 +118,23 @@ func serve(args []string) error {
 	if err != nil {
 		return fmt.Errorf("tracing: %w", err)
 	}
-	gw := proxy.New(cfg, telemetry.NewMetrics(), log)
+	if cfg.Limits.Store == config.StoreRedis {
+		// go-redis logs plain text to stderr by default.
+		limits.SetClientLogger(log, cfg.Limits.Redis.URL)
+	}
+	gw, err := proxy.New(cfg, telemetry.NewMetrics(), log)
+	if err != nil {
+		return err
+	}
+	defer gw.Close()
+	if cfg.Limits.Store == config.StoreRedis {
+		// Bounded by limits.redis.timeout, like every Redis call. Not fatal:
+		// requests fail open or closed, as configured, until Redis answers.
+		if err := gw.PingLimits(ctx); err != nil {
+			log.Warn("limits store unreachable at startup", "error", err.Error(),
+				"failure_mode", cfg.Limits.Redis.FailureMode)
+		}
+	}
 
 	servers := []*http.Server{newServer(listen, gw.Handler())}
 	if *metricsAddr != "" {

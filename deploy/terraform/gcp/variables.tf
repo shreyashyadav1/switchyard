@@ -27,7 +27,7 @@ variable "config_file" {
 }
 
 variable "provider_key_envs" {
-  description = "Environment variables holding provider API keys, matching api_key_env in the config. Terraform creates an empty secret for each; add the value with `gcloud secrets versions add` so it never enters Terraform state."
+  description = "Environment variables holding provider API keys, matching api_key_env in the config, or other secrets the config reads from the environment, such as SWITCHYARD_REDIS_URL for limits.store: redis. Terraform creates an empty secret for each and exposes it to the service as that variable; add the value with `gcloud secrets versions add` so it never enters Terraform state."
   type        = set(string)
   default     = ["GROQ_API_KEY"]
 }
@@ -39,7 +39,7 @@ variable "public" {
 }
 
 variable "max_instances" {
-  description = "Upper bound on instances. Rate limits and budgets are tracked per instance, so 1 keeps them exact."
+  description = "Upper bound on instances. With the default memory limits store each instance enforces rate limits and budgets on its own, so keep 1; even then they start over on every cold start after scaling to zero, so a key can spend its daily budget again. With limits.store: redis in the config (and SWITCHYARD_REDIS_URL in provider_key_envs) instances share them and keep them across cold starts, as long as Redis keeps its data, and this can be raised."
   type        = number
   default     = 1
 }

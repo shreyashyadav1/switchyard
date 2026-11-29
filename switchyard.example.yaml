@@ -52,5 +52,14 @@ breaker:
   failure_threshold: 5
   cooldown: 30s
 
+# Rate limits and budgets are kept in this process by default. To share them between replicas,
+# keep them in Redis; the URL, password included, comes from $SWITCHYARD_REDIS_URL.
+# limits:
+#   store: redis
+#   redis:
+#     key_prefix: "switchyard:"
+#     timeout: 100ms
+#     failure_mode: open   # or closed: answer 503 instead of skipping the check
+
 upstream_timeout: 30s
 request_timeout: 5m
