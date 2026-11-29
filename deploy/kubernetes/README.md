@@ -38,8 +38,20 @@ kubectl apply -n switchyard -k deploy/kubernetes
 
 Notes:
 
-- Keep `replicas: 1`. Rate limits, budgets and the cache are per process, so each extra
-  replica gives every key another full set of limits.
+- Keep `replicas: 1` with the default memory limits store. Rate limits, budgets and the cache
+  are per process, so each extra replica gives every key another full set of limits, and every
+  pod restart (a rollout included) gives every key a fresh day. To run more replicas, use the
+  Redis limits store: set `limits.store: redis` in the config, store the URL in a Secret, uncomment
+  the `SWITCHYARD_REDIS_URL` entry in `deployment.yaml`, and raise `replicas`:
+
+  ```sh
+  kubectl -n switchyard create secret generic switchyard-redis \
+    --from-literal=url="$SWITCHYARD_REDIS_URL"
+  ```
+
+  Replicas then share each key's rate limit and daily spend, which also survive restarts.
+  Breakers and the cache stay per pod; the [main README](../../README.md#running-several-replicas)
+  explains why and what happens when Redis is down.
 - Pods don't restart when a Secret changes. After updating the config, run
   `kubectl -n switchyard rollout restart deploy/switchyard`.
 - The NetworkPolicy needs a CNI that enforces it (Calico, Cilium, GKE Dataplane V2).

@@ -3,8 +3,9 @@ kind: Deployment
 metadata:
   name: switchyard
 spec:
-  # Rate limits, budgets and the cache are per process, so more replicas
-  # multiply every key's limits. Keep one until they move to a shared store.
+  # With the default memory limits store, rate limits and budgets are per
+  # process, so more replicas multiply every key's limits. Keep one unless the
+  # config sets limits.store: redis (see README.md).
   replicas: 1
   revisionHistoryLimit: 3
   strategy:
@@ -42,6 +43,13 @@ spec:
             # Uncomment to export traces over OTLP/HTTP.
             # - name: OTEL_EXPORTER_OTLP_ENDPOINT
             #   value: http://otel-collector.observability:4318
+            # With limits.store: redis in the config, every replica reads the
+            # shared Redis URL, password included, from a Secret.
+            # - name: SWITCHYARD_REDIS_URL
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: switchyard-redis
+            #       key: url
           envFrom:
             # Provider API keys named by api_key_env in the config.
             - secretRef:

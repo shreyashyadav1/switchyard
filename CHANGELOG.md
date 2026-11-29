@@ -25,3 +25,12 @@ All notable changes to this project are documented here. The format follows
 - Distroless container image and a Terraform module for Google Cloud Run.
 - Kustomize manifests for Kubernetes: hardened single-replica Deployment, separate API and
   metrics Services, NetworkPolicy, and a CI check with kubeconform.
+- Optional Redis limits store (`limits.store: redis`): every replica shares each key's
+  rate-limit bucket and daily spend, and both survive restarts and scale-to-zero. The token
+  bucket and spend updates run as atomic Lua scripts; every Redis call has a deadline
+  (`limits.redis.timeout`, default 100ms) and no retries; `limits.redis.failure_mode` (`open` by
+  default, or `closed`) decides whether a request is served or answered `503 limits_unavailable`
+  when Redis can't answer. The URL comes from `SWITCHYARD_REDIS_URL` (or `limits.redis.url_env`)
+  and is logged only with its credentials redacted. New metrics
+  `switchyard_limits_store_errors_total` and `switchyard_limits_store_duration_seconds`. The
+  memory store stays the default and behaves as before. Breakers and the cache stay per process.
