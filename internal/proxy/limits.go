@@ -187,7 +187,7 @@ func (g *Gateway) storeFailed(ctx context.Context, w http.ResponseWriter, op, ke
 		// The client left: nobody is waiting for an answer, and it says
 		// nothing about the store.
 		return false
-	case ctx.Err() != nil:
+	case ctx.Err() != nil || deadlinePassed(ctx):
 		// The request's own deadline passed during the call: a timeout like
 		// any other, not a store failure.
 		writeError(w, http.StatusGatewayTimeout, "upstream_error", "upstream_timeout",
@@ -205,6 +205,16 @@ func (g *Gateway) storeFailed(ctx context.Context, w http.ResponseWriter, op, ke
 	writeError(w, http.StatusServiceUnavailable, "server_error", "limits_unavailable",
 		"The gateway can't check this key's rate limit and budget right now; try again shortly.")
 	return false
+}
+
+// deadlinePassed reports whether ctx's deadline has passed, by the clock. A
+// call bounded by the deadline can return before ctx.Err() says so: go-redis
+// gives the socket the request's deadline, and the read can time out before
+// the context's own timer fires. Context deadlines use the real clock, so
+// this reads time.Now, not g.now.
+func deadlinePassed(ctx context.Context) bool {
+	d, ok := ctx.Deadline()
+	return ok && !time.Now().Before(d)
 }
 
 // storeDone records a store call's duration and, after a logged failure,

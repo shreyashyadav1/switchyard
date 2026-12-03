@@ -541,6 +541,48 @@ func TestRequestDeadlineDuringLimitsCheck(t *testing.T) {
 	}
 }
 
+// timerNotFired is a request context whose deadline has passed but whose
+// timer hasn't fired yet, so Err is still nil.
+type timerNotFired struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c timerNotFired) Deadline() (time.Time, bool) { return c.deadline, true }
+
+// go-redis gives the socket the request's deadline, and the read can time out
+// before the context's timer fires: two timers, in no set order. The Redis
+// call then returns while ctx.Err() is still nil, which is how
+// TestRequestDeadlineDuringLimitsCheck failed in a few runs in a hundred.
+// Here the request's context stays in that state, so every run checks it;
+// with its deadline already passed, the Redis call fails at once.
+func TestDeadlinePassedBeforeContextTimerFired(t *testing.T) {
+	addr := stalledRedis(t)
+	for _, mode := range []string{"open", "closed"} {
+		t.Run(mode, func(t *testing.T) {
+			primary := newUpstream(t, func(w http.ResponseWriter, _ int, _ map[string]any) { completion(w, 1000, 0) })
+			both, _, keys := limitedKeys(t)
+			h := newHarnessEnv(t, primary, newUpstream(t, status(500)),
+				keys+"\nlimits: {store: redis, redis: {timeout: 5s, failure_mode: "+mode+"}}",
+				map[string]string{"SWITCHYARD_REDIS_URL": "redis://" + addr}, &syncBuffer{})
+			ctx := timerNotFired{Context: context.Background(), deadline: time.Now().Add(-time.Millisecond)}
+			req := httptest.NewRequestWithContext(ctx, "POST", "/v1/chat/completions", strings.NewReader(chatBody))
+			req.Header.Set("Authorization", "Bearer "+both)
+			rec := httptest.NewRecorder()
+			h.gw.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusGatewayTimeout || errorCode(t, rec.Result()) != "upstream_timeout" {
+				t.Fatalf("status %d, want 504 upstream_timeout", rec.Code)
+			}
+			if n := storeErrors([]*harness{h}); n != 0 {
+				t.Errorf("%v store errors, want 0", n)
+			}
+			if primary.calls.Load() != 0 {
+				t.Error("the request must not reach the upstream")
+			}
+		})
+	}
+}
+
 // A client that leaves during a limits check is nobody to answer, and its
 // leaving says nothing about the store.
 func TestClientLeavesDuringLimitsCheck(t *testing.T) {
