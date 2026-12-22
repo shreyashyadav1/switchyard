@@ -1,5 +1,57 @@
 # Benchmarks
 
+## Full re-run on mains power (2026-12-22)
+
+The 2026-11-29 streaming and cache figures were taken in Low Power Mode, and that run's throughput
+numbers came from a test process holding about 3 GB (see below). This re-runs every benchmark in
+one go with neither problem: on mains power, Low Power Mode off throughout, and with the fake
+upstream's request log bounded (c45aa9c).
+
+- Command: `go test -run '^$' -bench . -benchmem -count=10 ./internal/proxy` (unchanged)
+- Code: main at 2be0188. Since 2026-11-29 the gateway has gained the optional Redis store (#6),
+  trace context only for opted-in providers and the 64 MiB response limit (#7), and the Redis
+  timeout fix (#9); the benchmark harness changed only in c45aa9c (bounded log).
+- Machine: the same MacBook Air (Apple M3, 8 GB, macOS 27.2.1, go1.27.3), on mains power,
+  `pmset` reporting `lowpowermode 0` before and after; load average 1.86 before, 3.43 after
+- Raw output: [benchmarks/2026-12-22-ac-power.txt](benchmarks/2026-12-22-ac-power.txt) (the
+  power state and load are recorded in its header and footer)
+
+**The bounded log did what was expected.** The whole run took 112 s, against 622 s on 2026-11-29
+and 607 s on 2026-11-04. The test process's resident memory, sampled every 10 s with `ps`, peaked
+at 37 MB, where the 2026-11-29 run reached about 3 GB. The throughput runs also became steady:
+the gateway's range over 10 runs is 24.2–24.8 µs, where it was 23.0–46.6 µs.
+
+| Benchmark | Direct, median (range) | Through the gateway, median (range) | Added by the gateway |
+| --- | --- | --- | --- |
+| Latency, one request at a time | 34.4 µs (32.6–34.9) | 80.8 µs (80.2–89.6) | **≈ 46 µs** |
+| Throughput, 8 goroutines | 10.5 µs (10.4–10.5) | 24.4 µs (24.2–24.8) | about 2.3× the CPU |
+| Stream, first event | 35.4 µs (35.3–35.6) | 80.0 µs (79.5–81.3) | **≈ 45 µs** |
+| Stream, whole (24 events) | 66.1 µs (66.0–66.8) | 173.0 µs (172.8–174.1) | ≈ 107 µs |
+| Cache miss | 33.9 µs (33.8–34.1) | 82.2 µs (82.0–82.8) | ≈ 48 µs |
+| Cache hit | 33.9 µs (33.8–34.1) | 40.7 µs (40.6–40.8) | ≈ 7 µs |
+
+The direct column for the cache rows is the same direct request in both rows. Allocations per
+request: latency 115 direct and 311 through the gateway; stream 122 and 381; cache 115 direct,
+331 on a miss and 161 on a hit.
+
+What changed against 2026-11-29:
+
+- **Latency overhead held:** ≈ 46 µs, against ≈ 45 µs on 2026-11-29 and ≈ 44 µs on 2026-11-04,
+  within the spread of the runs. The Redis store is off by default, as in this benchmark.
+- **Low Power Mode cost about 1.5×, as estimated.** The same non-streaming gateway request took
+  122.3 µs in Low Power Mode and 80.8 µs here (1.51×). On mains power the first stream event
+  arrives ≈ 45 µs later through the gateway (69 µs in Low Power Mode): again about what a whole
+  non-streaming request costs. The other 23 events add about 62 µs, 2.7 µs each (4.5 µs in
+  Low Power Mode). A cache hit takes 40.7 µs (61.8 µs), half a miss as before, and 7 µs more
+  than going straight to the fake upstream.
+- **Allocations rose slightly:** 311 per gateway request, against 306; streams 381 against 378;
+  cache misses 331 against 329 and hits 161 against 159. The gateway code changed between the
+  two runs (#6, #7, #9), and I haven't traced which change adds them. Bytes per request moved by
+  under 3 KB.
+
+As before, the upstream is a fake on loopback: provider latency, network jitter, real model pacing
+of streams and the Redis store's round trips are not measured.
+
 ## Gateway overhead, streaming and response cache (2026-11-29)
 
 The overhead benchmark again, now that the gateway has circuit breakers, and the first numbers for
@@ -118,8 +170,8 @@ decodes, copies and stores each request as before, so the work and the number of
 request are the same, and the results should stay comparable with both runs in this file. What
 goes away is the growth: the process should stay small, so the throughput runs should take far
 less than the 8 minutes above, and since they ran with the largest heap, they may also come out
-faster or with a narrower range. That is an expectation: the benchmark hasn't been run since the
-change.
+faster or with a narrower range. That was an expectation when written; the 2026-12-22 re-run at
+the top of this file confirmed it (112 s in all, 37 MB peak, gateway throughput range 24.2–24.8 µs).
 
 ## Gateway overhead (2026-11-04)
 
